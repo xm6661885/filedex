@@ -17,7 +17,9 @@ filedex search -e pdf -e md 合同       # 按后缀
 filedex search -u ~/Storage --after 7d   # 目录 + 7 天内修改（也支持 2026-01-01、12h）
 filedex search --min-size 100M --sort size   # 无关键词时纯按元数据筛选
 filedex search 晴天 -e mp3            # 音频标签（标题/艺人/专辑/歌词）
-filedex search 猫 -e jpg -e heic      # 图片 AI 描述（需启用 image_llm 插件）
+filedex search 猫 -e jpg -e heic      # 图片 AI 描述
+filedex search 发票 -e pdf -e docx -e xlsx   # PDF/Office 全文
+filedex search -f content 数据库迁移 -e py    # 代码文件含 LLM 概括（【LLM 概括】开头）
 filedex search -l ...                 # 只输出路径；--json 结构化；-n 50 --offset 50 翻页
 filedex show /path/to/file            # 查看某文件的索引元数据与提取内容
 ```

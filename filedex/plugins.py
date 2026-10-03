@@ -55,7 +55,7 @@ def discover(cfg):
             continue
         for sub in sorted(os.listdir(d)):
             folder = os.path.join(d, sub)
-            if os.path.isfile(os.path.join(folder, "plugin.json")):
+            if not sub.startswith("_") and os.path.isfile(os.path.join(folder, "plugin.json")):
                 p = Plugin(folder)
                 found.setdefault(p.name, p)  # first dir wins
     for name, p in found.items():

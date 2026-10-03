@@ -1,25 +1,36 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>filedex</title>
-<style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#2f6fdb}
-@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1c2027;--fg:#e6e8eb;--mut:#9aa3af;--line:#2c323b;--acc:#6ea0ff}}
-*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg)}
-header{display:flex;gap:16px;align-items:center;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line)}
-header b{font-size:16px}nav button{background:none;border:0;color:var(--mut);padding:6px 10px;cursor:pointer;font:inherit}
-nav button[aria-current=page]{color:var(--acc);border-bottom:2px solid var(--acc)}
-main{max-width:1100px;margin:20px auto;padding:0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:16px}
-input,select,textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 9px}
+<title>filedex</title><meta name="theme-color" content="#F0EEE6">
+<style>:root{--bg:#F0EEE6;--card:#FAF9F5;--fg:#141413;--mut:#6B6A64;--line:#E3DFD3;--acc:#D97757;--acc2:#C6613F;--mark:#F5D9CC}
+@media(prefers-color-scheme:dark){:root{--bg:#1F1E1D;--card:#262624;--fg:#F0EEE6;--mut:#A3A199;--line:#3A3936;--acc:#E08A6D;--acc2:#D97757;--mark:#5A3426}}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg)}
+header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line)}
+header b{font-size:17px;font-family:ui-serif,Georgia,"Songti SC",serif;letter-spacing:.2px}
+nav{display:flex;overflow-x:auto}nav button{background:none;border:0;color:var(--mut);padding:8px 10px;cursor:pointer;font:inherit;white-space:nowrap}
+nav button[aria-current=page]{color:var(--acc2);box-shadow:inset 0 -2px 0 var(--acc)}
+main{max-width:1100px;margin:20px auto;padding:0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+input,select,textarea{font:inherit;font-size:16px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;max-width:100%}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--acc);outline-offset:1px}
 textarea{width:100%;font-family:ui-monospace,monospace;font-size:13px}
-button.p{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font:inherit}
-button.s{background:none;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer;font:inherit}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.grow{flex:1;min-width:220px}
-.res{padding:10px 0;border-bottom:1px solid var(--line)}.res:last-child{border:0}
-.res a{color:var(--acc);cursor:pointer;word-break:break-all;text-decoration:none}.meta{color:var(--mut);font-size:12px}
-.snip{font-size:13px;margin-top:3px;white-space:pre-wrap;word-break:break-word}mark{background:#ffe58a;color:#000;padding:0 1px}
-table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-.err{color:#d33}.hide{display:none}pre{white-space:pre-wrap;word-break:break-word;max-height:60vh;overflow:auto;background:var(--bg);padding:10px;border-radius:6px}
-label{color:var(--mut);font-size:12px;display:block;margin-top:10px}
+button.p{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:8px 16px;cursor:pointer;font:inherit}button.p:hover{background:var(--acc2)}
+button.s{background:none;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer;font:inherit}
+button:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.grow{flex:1;min-width:200px}
+.res{padding:12px 0;border-bottom:1px solid var(--line)}.res:last-child{border:0}
+.res a{color:var(--acc2);cursor:pointer;word-break:break-all;text-decoration:none;font-weight:500}.res a:hover{text-decoration:underline}
+.meta{color:var(--mut);font-size:12.5px}
+.snip{font-size:13.5px;margin-top:4px;white-space:pre-wrap;word-break:break-word}mark{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px}
+.tbl{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-word}
+.err{color:#B53333}.hide{display:none!important}
+pre{white-space:pre-wrap;word-break:break-word;max-height:60vh;overflow:auto;background:var(--bg);padding:12px;border-radius:8px;font-size:13px}
+label{color:var(--mut);font-size:12.5px;display:block;margin-top:10px}
+#dlg{position:fixed;inset:0;background:#14141380;display:flex;align-items:center;justify-content:center;z-index:10;padding:12px}
+#dlg .card{width:min(900px,100%);max-height:92vh;overflow:auto;margin:0}
+@media(max-width:640px){main{margin:12px auto;padding:0 10px}header{padding:8px 12px}.card{padding:12px;border-radius:10px}
+ #filters input{flex:1 1 40%;min-width:0}#sf .row:first-child>*{flex:1 1 auto}#q{flex-basis:100%}
+ #dlg{padding:0;align-items:stretch}#dlg .card{max-height:100vh;border-radius:0}pre{max-height:none}}
 </style></head><body>
 <div id="login" class="hide"><main><div class="card" style="max-width:340px;margin:15vh auto">
 <h2 style="margin-top:0">filedex</h2><form id="lf"><label for="pw">密码</label>
@@ -37,7 +48,7 @@ label{color:var(--mut);font-size:12px;display:block;margin-top:10px}
 <select id="field" aria-label="字段"><option value="all">全部</option><option value="name">文件名</option><option value="path">路径</option><option value="content">内容</option></select>
 <select id="sort" aria-label="排序"><option value="rank">相关度</option><option value="mtime">修改时间</option><option value="size">大小</option><option value="name">名称</option></select>
 <button class="p">搜索</button></div>
-<div class="row" style="margin-top:8px">
+<div class="row" id="filters" style="margin-top:8px">
 <input id="ext" placeholder="后缀 如 md,pdf" size="12" aria-label="后缀">
 <input id="under" placeholder="目录前缀 /home/..." size="22" aria-label="目录">
 <input id="after" placeholder="之后 7d / 2026-01-01" size="16" aria-label="修改时间之后">
@@ -49,8 +60,8 @@ label{color:var(--mut);font-size:12px;display:block;margin-top:10px}
 </section>
 <section id="t-status" class="hide"><div class="card"><div class="row">
 <button class="p" id="reidx">立即重新索引</button><button class="s" id="retry">重试失败项</button><button class="s" id="stop">停止当前任务</button></div>
-<div id="st" style="margin-top:12px"></div></div>
-<div class="card"><h3 style="margin-top:0">最近错误</h3><div id="errs"></div></div></section>
+<div id="st" class="tbl" style="margin-top:12px"></div></div>
+<div class="card"><h3 style="margin-top:0">最近错误</h3><div id="errs" class="tbl"></div></div></section>
 <section id="t-config" class="hide"><div class="card">
 <label for="roots">索引目录（每行一个）</label><textarea id="roots" rows="4"></textarea>
 <label for="exclude">排除（每行一个 glob，匹配文件名，含 / 时匹配路径）</label><textarea id="exclude" rows="5"></textarea>
@@ -59,10 +70,10 @@ label{color:var(--mut);font-size:12px;display:block;margin-top:10px}
 <label for="raw">完整配置 JSON（ext_map 设置后缀使用哪个插件；api_key 显示为 __unchanged__ 表示保持原值）</label>
 <textarea id="raw" rows="22"></textarea>
 <div class="row" style="margin-top:10px"><button class="p" id="save">保存</button><span id="cmsg"></span></div></div></section>
-<section id="t-plugins" class="hide"><div class="card" id="pl"></div></section>
+<section id="t-plugins" class="hide"><div class="card tbl" id="pl"></div></section>
 </main></div>
-<div id="dlg" class="hide" style="position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center" role="dialog" aria-modal="true">
-<div class="card" style="width:min(900px,94vw);max-height:90vh;overflow:auto"><div class="row"><b id="dt" class="grow" style="word-break:break-all"></b><button class="s" id="dclose">关闭</button></div>
+<div id="dlg" class="hide" role="dialog" aria-modal="true" aria-labelledby="dt">
+<div class="card"><div class="row"><b id="dt" class="grow" style="word-break:break-all"></b><button class="s" id="dclose">关闭</button></div>
 <div id="dm" class="meta"></div><pre id="db"></pre></div></div>
 <script>
 const $=s=>document.querySelector(s);
@@ -94,7 +105,7 @@ $('#results').addEventListener('click',e=>{const a=e.target.closest('a[data-id]'
 $('#results').addEventListener('keydown',e=>{if(e.key=='Enter'){const a=e.target.closest('a[data-id]');if(a)openDoc(a.dataset.id)}});
 async function openDoc(id){const r=await api('/api/show?id='+id);$('#dt').textContent=r.path;
  $('#dm').textContent=`${hs(r.size)} · ${dt(r.mtime)} · 插件 ${r.plugin||'-'} · 状态 ${r.status}${r.error?' · '+r.error:''}`;$('#db').textContent=r.body||'(无内容)';$('#dlg').classList.remove('hide');$('#dclose').focus()}
-$('#dclose').onclick=()=>$('#dlg').classList.add('hide');document.addEventListener('keydown',e=>{if(e.key=='Escape')$('#dlg').classList.add('hide')});
+$('#dclose').onclick=()=>$('#dlg').classList.add('hide');$('#dlg').onclick=e=>{if(e.target.id=='dlg')$('#dlg').classList.add('hide')};document.addEventListener('keydown',e=>{if(e.key=='Escape')$('#dlg').classList.add('hide')});
 // status
 let stT;async function loadStatus(){clearTimeout(stT);try{const s=await api('/api/status');let sum='';try{sum=JSON.stringify(JSON.parse(s.last_scan_summary))}catch{}
  $('#st').innerHTML=`<table><tr><th>运行中</th><td>${s.running?'是（'+esc(s.scan_state)+'）':'否'}</td></tr><tr><th>文件数</th><td>${s.files}（目录 ${s.dirs}）</td></tr>

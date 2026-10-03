@@ -1,0 +1,17 @@
+{
+  "name": "office",
+  "description": "Office 文档（docx/xlsx/pptx）：通过 officecli view text 提取全文",
+  "extensions": [
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".docm",
+    ".xlsm",
+    ".pptm"
+  ],
+  "max_concurrency": 1,
+  "options": {
+    "bin": "officecli",
+    "timeout": 180
+  }
+}

@@ -9,6 +9,8 @@ Local file indexer + search ("spotlight for agents"). Python 3.13 stdlib + Pillo
 - `filedex/plugins.py` — discovery. `plugins/<name>/plugin.json` + `main.py` with `extract(path, options) -> str|None`, optional `check(options) -> errmsg|None`. Extension routing: plugin priority, then `config.ext_map` overrides (`""` disables).
 - `filedex/cli.py` — argparse CLI; `flock` on `<db>.lock` ensures a single indexer (CLI or daemon).
 - `filedex/web.py` + `static/index.html` — stdlib HTTP server, HMAC cookie auth, login throttling, scheduler thread for periodic scans.
+- Built-in plugins: `text` (docs full text), `text_llm` (code: LLM summary + full text), `pdf` (pypdf), `office` (officecli view text), `audio_tags` (mutagen), `image_llm` (Pillow/HEIC -> vision LLM). LLM plugins share `plugins/_shared/llm.py`; creds read at call time from `config_from` (llm-cli config) unless set explicitly. Folders starting with `_` are not plugins.
+- Files with no matching plugin still get name/path/size/mtime indexed (status `skip`).
 - `deploy/` — CLI wrapper, user systemd unit, nginx server block. `install.sh` is idempotent.
 
 ## Search semantics (do not regress)

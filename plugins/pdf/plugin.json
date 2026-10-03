@@ -1,0 +1,11 @@
+{
+  "name": "pdf",
+  "description": "PDF：pypdf 提取文本层全文 + 标题/作者等元数据（扫描件无文本层）",
+  "extensions": [
+    ".pdf"
+  ],
+  "max_concurrency": 2,
+  "options": {
+    "max_pages": 2000
+  }
+}

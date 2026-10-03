@@ -15,7 +15,7 @@ DEFAULT = {
     ],
     "follow_symlinks": False,
     "index_hidden": True,
-    "concurrency": 2,             # content-extraction worker threads
+    "concurrency": 4,             # content-extraction worker threads
     "batch_size": 200,            # rows per sqlite transaction
     "max_content_chars": 5000000,  # per-file cap (chars); 0 = unlimited
     "scan_interval_minutes": 60,  # 0 disables periodic scans in the daemon
@@ -27,7 +27,10 @@ DEFAULT = {
     "plugins": {
         "text": {"enabled": True},
         "audio_tags": {"enabled": True},
-        "image_llm": {"enabled": False, "base_url": "", "api_key": "", "model": ""},
+        "pdf": {"enabled": True},
+        "office": {"enabled": True},
+        "text_llm": {"enabled": True},
+        "image_llm": {"enabled": True},
     },
     "web": {"host": "::", "port": 8768, "password": "070827", "secret": ""},
 }

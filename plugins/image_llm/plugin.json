@@ -1,11 +1,24 @@
 {
   "name": "image_llm",
   "description": "图片：压缩后（含 HEIC）发给 OpenAI 兼容视觉模型生成描述，并附带 EXIF 信息",
-  "extensions": [".jpg",".jpeg",".png",".webp",".gif",".bmp",".tif",".tiff",".heic",".heif",".avif"],
+  "extensions": [
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+    ".avif"
+  ],
   "options": {
-    "base_url": "https://api.openai.com/v1",
+    "config_from": "~/.config/llm-cli/config.json",
+    "base_url": "",
     "api_key": "",
-    "model": "gpt-4o-mini",
+    "model": "",
     "max_side": 1024,
     "jpeg_quality": 80,
     "min_bytes": 10240,
