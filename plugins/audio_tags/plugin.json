@@ -1,0 +1,7 @@
+{
+  "name": "audio_tags",
+  "description": "音频标签：标题/艺人/专辑/年份/流派/歌词/时长等（mutagen）",
+  "extensions": [".mp3",".flac",".m4a",".m4b",".aac",".ogg",".oga",".opus",".wav",".wma",".ape",".wv",".aiff",".aif",".dsf"],
+  "options": {"include_lyrics": true},
+  "max_concurrency": 4
+}

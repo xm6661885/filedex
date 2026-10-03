@@ -1,0 +1,3 @@
+#!/bin/sh
+# installed to ~/.local/bin/filedex
+cd /home/xm666/filedex && exec /home/xm666/filedex/.venv/bin/python -m filedex.cli "$@"

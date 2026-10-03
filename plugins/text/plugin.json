@@ -1,0 +1,7 @@
+{
+  "name": "text",
+  "description": "纯文本/源码：读取文件内容（自动识别 UTF-8/GBK 等编码，跳过二进制）",
+  "extensions": [".txt",".md",".markdown",".rst",".log",".csv",".tsv",".json",".jsonl",".yaml",".yml",".toml",".ini",".cfg",".conf",".xml",".html",".htm",".css",".js",".mjs",".cjs",".ts",".tsx",".jsx",".vue",".py",".sh",".bash",".zsh",".c",".h",".cc",".cpp",".hpp",".java",".kt",".go",".rs",".rb",".php",".pl",".lua",".sql",".srt",".ass",".vtt",".lrc",".tex",".bib",".env.example",".service",".nginx",".properties",".gradle",".swift",".m",".r",".dart",".scala",".cs",".ps1",".bat",".makefile",".dockerfile",".gitignore"],
+  "options": {"max_bytes": 20000000},
+  "max_concurrency": 4
+}

@@ -1,0 +1,17 @@
+{
+  "name": "image_llm",
+  "description": "图片：压缩后（含 HEIC）发给 OpenAI 兼容视觉模型生成描述，并附带 EXIF 信息",
+  "extensions": [".jpg",".jpeg",".png",".webp",".gif",".bmp",".tif",".tiff",".heic",".heif",".avif"],
+  "options": {
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-4o-mini",
+    "max_side": 1024,
+    "jpeg_quality": 80,
+    "min_bytes": 10240,
+    "timeout": 120,
+    "retries": 3,
+    "prompt": "用中文简洁描述这张图片：主体、场景、可见文字（原样转写）、显著物体与颜色。只输出描述，不超过200字。"
+  },
+  "max_concurrency": 2
+}

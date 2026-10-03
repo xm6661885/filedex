@@ -1,0 +1,17 @@
+[Unit]
+Description=filedex file index (web UI + periodic indexer)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/xm666/filedex
+ExecStart=/home/xm666/filedex/.venv/bin/python -m filedex.cli serve
+Restart=on-failure
+RestartSec=5
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=400M
+MemoryMax=600M
+
+[Install]
+WantedBy=default.target

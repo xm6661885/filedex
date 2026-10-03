@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>filedex</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1d2330;--mut:#667085;--line:#e3e6eb;--acc:#2f6fdb}
+@media(prefers-color-scheme:dark){:root{--bg:#14171c;--card:#1c2027;--fg:#e6e8eb;--mut:#9aa3af;--line:#2c323b;--acc:#6ea0ff}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;gap:16px;align-items:center;padding:10px 20px;background:var(--card);border-bottom:1px solid var(--line)}
+header b{font-size:16px}nav button{background:none;border:0;color:var(--mut);padding:6px 10px;cursor:pointer;font:inherit}
+nav button[aria-current=page]{color:var(--acc);border-bottom:2px solid var(--acc)}
+main{max-width:1100px;margin:20px auto;padding:0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:16px}
+input,select,textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 9px}
+textarea{width:100%;font-family:ui-monospace,monospace;font-size:13px}
+button.p{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font:inherit}
+button.s{background:none;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer;font:inherit}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.grow{flex:1;min-width:220px}
+.res{padding:10px 0;border-bottom:1px solid var(--line)}.res:last-child{border:0}
+.res a{color:var(--acc);cursor:pointer;word-break:break-all;text-decoration:none}.meta{color:var(--mut);font-size:12px}
+.snip{font-size:13px;margin-top:3px;white-space:pre-wrap;word-break:break-word}mark{background:#ffe58a;color:#000;padding:0 1px}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.err{color:#d33}.hide{display:none}pre{white-space:pre-wrap;word-break:break-word;max-height:60vh;overflow:auto;background:var(--bg);padding:10px;border-radius:6px}
+label{color:var(--mut);font-size:12px;display:block;margin-top:10px}
+</style></head><body>
+<div id="login" class="hide"><main><div class="card" style="max-width:340px;margin:15vh auto">
+<h2 style="margin-top:0">filedex</h2><form id="lf"><label for="pw">密码</label>
+<input id="pw" type="password" autocomplete="current-password" style="width:100%"><p class="err" id="lerr" role="alert"></p>
+<button class="p">登录</button></form></div></main></div>
+<div id="app" class="hide">
+<header><b>filedex</b><nav id="nav">
+<button data-t="search" aria-current="page">搜索</button><button data-t="status">状态</button>
+<button data-t="config">配置</button><button data-t="plugins">插件</button></nav>
+<span style="flex:1"></span><button class="s" id="logout">退出</button></header>
+<main>
+<section id="t-search">
+<form class="card" id="sf"><div class="row">
+<input class="grow" id="q" placeholder='子串严格匹配，空格分隔多个条件（AND），"引号" 保留空格' aria-label="搜索词">
+<select id="field" aria-label="字段"><option value="all">全部</option><option value="name">文件名</option><option value="path">路径</option><option value="content">内容</option></select>
+<select id="sort" aria-label="排序"><option value="rank">相关度</option><option value="mtime">修改时间</option><option value="size">大小</option><option value="name">名称</option></select>
+<button class="p">搜索</button></div>
+<div class="row" style="margin-top:8px">
+<input id="ext" placeholder="后缀 如 md,pdf" size="12" aria-label="后缀">
+<input id="under" placeholder="目录前缀 /home/..." size="22" aria-label="目录">
+<input id="after" placeholder="之后 7d / 2026-01-01" size="16" aria-label="修改时间之后">
+<input id="before" placeholder="之前" size="10" aria-label="修改时间之前">
+<input id="min_size" placeholder="最小 1M" size="8" aria-label="最小大小">
+<input id="max_size" placeholder="最大" size="8" aria-label="最大大小"></div></form>
+<div class="card" id="results" aria-live="polite"></div>
+<div class="row" id="more" style="justify-content:center"></div>
+</section>
+<section id="t-status" class="hide"><div class="card"><div class="row">
+<button class="p" id="reidx">立即重新索引</button><button class="s" id="retry">重试失败项</button><button class="s" id="stop">停止当前任务</button></div>
+<div id="st" style="margin-top:12px"></div></div>
+<div class="card"><h3 style="margin-top:0">最近错误</h3><div id="errs"></div></div></section>
+<section id="t-config" class="hide"><div class="card">
+<label for="roots">索引目录（每行一个）</label><textarea id="roots" rows="4"></textarea>
+<label for="exclude">排除（每行一个 glob，匹配文件名，含 / 时匹配路径）</label><textarea id="exclude" rows="5"></textarea>
+<div class="row"><div><label for="conc">并发数</label><input id="conc" type="number" min="1" max="16" size="4"></div>
+<div><label for="intv">定时扫描间隔（分钟，0=关闭）</label><input id="intv" type="number" min="0" size="6"></div></div>
+<label for="raw">完整配置 JSON（ext_map 设置后缀使用哪个插件；api_key 显示为 __unchanged__ 表示保持原值）</label>
+<textarea id="raw" rows="22"></textarea>
+<div class="row" style="margin-top:10px"><button class="p" id="save">保存</button><span id="cmsg"></span></div></div></section>
+<section id="t-plugins" class="hide"><div class="card" id="pl"></div></section>
+</main></div>
+<div id="dlg" class="hide" style="position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center" role="dialog" aria-modal="true">
+<div class="card" style="width:min(900px,94vw);max-height:90vh;overflow:auto"><div class="row"><b id="dt" class="grow" style="word-break:break-all"></b><button class="s" id="dclose">关闭</button></div>
+<div id="dm" class="meta"></div><pre id="db"></pre></div></div>
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const hs=n=>{for(const u of['B','K','M','G','T']){if(n<1024||u=='T')return(u=='B'?n:n.toFixed(1))+u;n/=1024}};
+const dt=t=>t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'-';
+async function api(p,b){const r=await fetch(p,b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{});
+ if(r.status==401){show(false);throw new Error('login')}const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
+function show(a){$('#login').classList.toggle('hide',a);$('#app').classList.toggle('hide',!a);if(!a)$('#pw').focus()}
+$('#lf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
+ if(r.ok){show(true);$('#q').focus()}else $('#lerr').textContent=(await r.json()).error};
+$('#logout').onclick=async()=>{await api('/api/logout',{});show(false)};
+document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#nav button').forEach(x=>x.removeAttribute('aria-current'));b.setAttribute('aria-current','page');
+ document.querySelectorAll('main>section').forEach(s=>s.classList.add('hide'));$('#t-'+b.dataset.t).classList.remove('hide');({status:loadStatus,config:loadConfig,plugins:loadPlugins})[b.dataset.t]?.()});
+// search
+let off=0;const LIM=50;
+function hl(s){return esc(s).replace(/\[/g,'<mark>').replace(/\]/g,'</mark>')}
+async function doSearch(append){if(!append)off=0;const p=new URLSearchParams({limit:LIM,offset:off});
+ for(const k of['q','field','sort','ext','under','after','before','min_size','max_size']){const v=$('#'+k).value.trim();if(v)p.set(k,v)}
+ const box=$('#results');if(!append)box.innerHTML='<span class="meta">搜索中…</span>';
+ try{const t0=performance.now();const rows=await api('/api/search?'+p);const ms=Math.round(performance.now()-t0);
+  const html=rows.map(r=>`<div class="res"><a data-id="${r.id}" tabindex="0">${esc(r.path)}</a>
+   <div class="meta">${hs(r.size)} · ${dt(r.mtime)} · ${esc(r.plugin||'仅元数据')}</div>${r.snip&&r.snip.replace(/[…\[\]\s]/g,'')?`<div class="snip">${hl(r.snip)}</div>`:''}</div>`).join('');
+  if(append)box.insertAdjacentHTML('beforeend',html);else box.innerHTML=(rows.length?`<div class="meta">${ms} ms</div>`:'<span class="meta">没有结果</span>')+html;
+  $('#more').innerHTML=rows.length==LIM?'<button class="s" id="mb">更多</button>':'';if(rows.length==LIM)$('#mb').onclick=()=>{off+=LIM;doSearch(true)};
+ }catch(e){if(e.message!='login')box.innerHTML=`<span class="err">${esc(e.message)}</span>`}}
+$('#sf').onsubmit=e=>{e.preventDefault();doSearch()};
+$('#results').addEventListener('click',e=>{const a=e.target.closest('a[data-id]');if(a)openDoc(a.dataset.id)});
+$('#results').addEventListener('keydown',e=>{if(e.key=='Enter'){const a=e.target.closest('a[data-id]');if(a)openDoc(a.dataset.id)}});
+async function openDoc(id){const r=await api('/api/show?id='+id);$('#dt').textContent=r.path;
+ $('#dm').textContent=`${hs(r.size)} · ${dt(r.mtime)} · 插件 ${r.plugin||'-'} · 状态 ${r.status}${r.error?' · '+r.error:''}`;$('#db').textContent=r.body||'(无内容)';$('#dlg').classList.remove('hide');$('#dclose').focus()}
+$('#dclose').onclick=()=>$('#dlg').classList.add('hide');document.addEventListener('keydown',e=>{if(e.key=='Escape')$('#dlg').classList.add('hide')});
+// status
+let stT;async function loadStatus(){clearTimeout(stT);try{const s=await api('/api/status');let sum='';try{sum=JSON.stringify(JSON.parse(s.last_scan_summary))}catch{}
+ $('#st').innerHTML=`<table><tr><th>运行中</th><td>${s.running?'是（'+esc(s.scan_state)+'）':'否'}</td></tr><tr><th>文件数</th><td>${s.files}（目录 ${s.dirs}）</td></tr>
+ <tr><th>总大小</th><td>${hs(s.total_size)}</td></tr><tr><th>数据库</th><td>${hs(s.db_bytes)}</td></tr>
+ <tr><th>状态分布</th><td>${esc(JSON.stringify(s.by_status))}</td></tr><tr><th>插件分布</th><td>${esc(JSON.stringify(s.by_plugin))}</td></tr>
+ <tr><th>上次扫描</th><td>${dt(+s.last_scan_start)} → ${dt(+s.last_scan_end)}<br><span class="meta">${esc(sum)}</span></td></tr>
+ ${s.last_error?`<tr><th>错误</th><td class="err">${esc(s.last_error)}</td></tr>`:''}</table>`;
+ const er=await api('/api/errors');$('#errs').innerHTML=er.length?'<table>'+er.map(r=>`<tr><td>${esc(r.path)}</td><td>${esc(r.plugin)}</td><td class="err">${esc(r.error)}</td></tr>`).join('')+'</table>':'<span class="meta">无</span>';
+ if(!$('#t-status').classList.contains('hide'))stT=setTimeout(loadStatus,5000)}catch(e){}}
+$('#reidx').onclick=async()=>{await api('/api/reindex',{});setTimeout(loadStatus,1500)};
+$('#retry').onclick=async()=>{await api('/api/reindex',{retry_errors:true});setTimeout(loadStatus,1500)};
+$('#stop').onclick=async()=>{await api('/api/stop',{});setTimeout(loadStatus,1500)};
+// config
+async function loadConfig(){const c=await api('/api/config');$('#raw').value=JSON.stringify(c,null,2);$('#roots').value=c.roots.join('\n');
+ $('#exclude').value=c.exclude.join('\n');$('#conc').value=c.concurrency;$('#intv').value=c.scan_interval_minutes;$('#cmsg').textContent=''}
+$('#save').onclick=async()=>{try{const c=JSON.parse($('#raw').value);const L=s=>s.split('\n').map(x=>x.trim()).filter(Boolean);
+ c.roots=L($('#roots').value);c.exclude=L($('#exclude').value);c.concurrency=+$('#conc').value||1;c.scan_interval_minutes=+$('#intv').value;
+ await api('/api/config',c);$('#cmsg').textContent='已保存，下次扫描生效';loadConfig()}catch(e){$('#cmsg').innerHTML=`<span class="err">${esc(e.message)}</span>`}};
+// plugins
+async function loadPlugins(){const ps=await api('/api/plugins');$('#pl').innerHTML='<table><tr><th>插件</th><th>状态</th><th>实际生效后缀</th><th>默认选项</th></tr>'+ps.map(p=>
+ `<tr><td><b>${esc(p.name)}</b><div class="meta">${esc(p.description)}</div><div class="meta">${esc(p.folder)}</div></td><td>${p.enabled?'启用':'停用'}</td>
+ <td>${esc(p.active.join(' '))||'-'}</td><td><pre style="margin:0;max-height:200px">${esc(JSON.stringify(p.defaults,null,1))}</pre></td></tr>`).join('')+'</table>'}
+fetch('/api/me').then(r=>r.json()).then(j=>show(j.authed));
+</script></body></html>
