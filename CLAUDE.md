@@ -37,3 +37,16 @@ Strict case-insensitive substring match, terms ANDed, `"quoted"` keeps spaces. T
 - Test against a scratch tree: `FILEDEX_CONFIG_DIR=/tmp/x/cfg` with a config whose `roots`/`db_path`/`library.root` point into /tmp; clean up after.
 - Changing a file's plugin routing or content re-extracts it; `filedex index --retry-errors` retries failures.
 - Data: `~/.local/share/filedex/` — `index.db`, `tags-backup.json`, `library-journal/*.jsonl`, `thumbs/`.
+
+## Status / handoff (update when things change)
+Last session 2026-10-15 (commit e764bea):
+- Built: hierarchical tags + rules + AI suggestions (`tags.py`), flat library import/undo (`library.py`), unified `llm.providers` (keys migrated as `xm-agent` / `xm-index`; old config backed up at `~/.config/filedex/config.json.bak-20261015`), API tokens, modular `web/` with 浏览/整理 tabs, docs/API.md for a future iOS app, tests.
+- Migrated: `/mnt/extdisk/Storage/*` (minus Pictures/地铁打卡) + `~/Agents/collect` **copied** into `~/Storage` with `scripts/migrate/extdisk-2026-10.json` (4023 ops, 74 GB, 0 errors, journal `20261015-113443.jsonl`). Old folder meaning → tags. Music/INDEX playlists → `歌单/*` + rules 歌手/周杰伦, 歌手/陈奕迅, 人物/永雏塔菲 (`scripts/migrate/music_index_tags.py`). Collect notes hand-tagged (`scripts/migrate/collect-tags.json`). `/mnt/extdisk` untouched; Bilirecord not copied.
+- Config now: roots = `~/Storage` + `/mnt/extdisk/Bilirecord`; `scan_interval_minutes=0`, `concurrency=2` — the user stopped a big index run because RAM nearly ran out. **Don't start large index/LLM jobs without asking; use small batches** (`filedex index --limit 100`).
+
+TODO (next session):
+1. ~1140 files still `pending` extraction (≈600 images/image_llm, ≈390 code/text_llm, ≈240 text). Run in small batches when the user agrees, then re-enable `scan_interval_minutes` (was 60).
+2. A code review of the new modules was interrupted (memory); redo it with one small agent when idle and fix findings (+tests).
+3. Auto-writers still write to old paths: SCNU WeChat archive (every 2h → /mnt/extdisk/Storage/SCNU), BililiveRecorder (→ /mnt/extdisk/Bilirecord), collect agent (→ ~/Agents/collect). Plan: `library.sources` copy specs + `auto_organize`, or point them at `~/Storage/Inbox`. User said later.
+4. Decide the fate of `/mnt/extdisk/Storage` once the experiment is accepted (keep as backup / delete); openlist exposes it as `/Storage` and `~/Storage` as `/SSD`; Music README links into openlist URLs.
+5. Optional: more rules (e.g. SCNU docs mentioning 华南师范 without 机构 tag — 26 found), AI suggestions for the ~3100 untagged files (in batches), `views.dir` symlink tree, iOS app.
