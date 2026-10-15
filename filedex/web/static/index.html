@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>filedex</title><meta name="theme-color" content="#F0EEE6">
+<link rel="stylesheet" href="/app.css"></head><body>
+<div id="login" class="hide"><main><div class="card" style="max-width:340px;margin:15vh auto">
+<h2 style="margin-top:0">filedex</h2><form id="lf"><label for="pw">密码</label>
+<input id="pw" type="password" autocomplete="current-password" style="width:100%"><p class="err" id="lerr" role="alert"></p>
+<button class="p">登录</button></form></div></main></div>
+<div id="app" class="hide">
+<header><b>filedex</b><nav id="nav">
+<button data-t="search" aria-current="page">搜索</button><button data-t="browse">浏览</button><button data-t="agent">Agent</button><button data-t="organize">整理</button><button data-t="files">文件</button><button data-t="status">状态</button>
+<button data-t="config">设置</button></nav>
+<span style="flex:1"></span><button class="s" id="logout">退出</button></header>
+<main>
+<section id="t-search">
+<form class="card" id="sf"><div class="row">
+<input class="grow" id="q" placeholder='子串严格匹配，空格分隔多个条件（AND），"引号" 保留空格' aria-label="搜索词">
+<select id="field" aria-label="字段"><option value="all">全部</option><option value="name">文件名</option><option value="path">路径</option><option value="content">内容</option></select>
+<select id="sort" aria-label="排序"><option value="rank">相关度</option><option value="mtime">修改时间</option><option value="size">大小</option><option value="name">名称</option></select>
+<label class="ck"><input type="checkbox" id="fast"> 快速（仅名称/路径）</label><button class="p">搜索</button></div>
+<details id="search-filters"><summary>高级筛选<span id="filter-count"></span></summary>
+<p class="meta">可按后缀（如 md,pdf）、目录前缀（如 /home/user/docs）、修改时间（如 7d 或 2026-01-01）和文件大小（如 1M）缩小范围，多个已填条件需同时满足。</p>
+<div class="row" id="filters" style="margin-top:8px">
+<input id="ext" placeholder="后缀 如 md,pdf" size="12" aria-label="后缀">
+<input id="under" placeholder="目录前缀 /home/..." size="22" aria-label="目录">
+<input id="after" placeholder="之后 7d / 2026-01-01" size="16" aria-label="修改时间之后">
+<input id="before" placeholder="之前" size="10" aria-label="修改时间之前">
+<input id="min_size" placeholder="最小 1M" size="8" aria-label="最小大小">
+<input id="max_size" placeholder="最大" size="8" aria-label="最大大小">
+<input id="stag" placeholder="标签 如 人物/永雏塔菲" size="22" aria-label="必须有的标签（逗号分隔）" list="taglist">
+<input id="sntag" placeholder="排除标签" size="14" aria-label="排除的标签（逗号分隔）" list="taglist">
+<label class="ck"><input type="checkbox" id="suntag"> 仅未打标签</label></div></details></form>
+<div class="card" id="results" aria-live="polite"></div>
+<div class="row" id="more" style="justify-content:center"></div>
+</section>
+<section id="t-browse" class="hide">
+<div class="card"><div class="row"><nav class="crumbs grow" id="bcrumbs" aria-label="标签路径"></nav>
+<input id="bq" class="grow" placeholder="在当前视图内搜索" aria-label="在当前视图内搜索" style="max-width:260px">
+<select id="bsort" aria-label="排序"><option value="mtime">最新</option><option value="name">名称</option><option value="size">大小</option><option value="rank">相关度</option></select>
+<select id="bkind" aria-label="类型"><option value="">全部类型</option></select></div>
+<div id="bfolders" class="folders"></div></div>
+<div class="card"><div class="row"><span id="bhead" class="meta grow"></span><button class="s" id="bmode" type="button">网格</button><button class="s" id="bbulk" type="button">给这些文件打标签</button></div>
+<div id="bfiles"></div><div class="row" id="bmore" style="justify-content:center;margin-top:8px"></div></div>
+</section>
+<section id="t-organize" class="hide">
+<div class="card"><h3>收件箱</h3><p class="meta" id="olib"></p>
+<p class="meta">把文件放进收件箱（或用 App / <code>POST /api/upload</code> 上传），整理时按类型移入对应文件夹；收件箱里的子文件夹名会变成 <code>合集/…</code> 标签。相同内容的文件不会重复保存。</p>
+<div class="row"><button class="s" id="oplan" type="button">预览整理</button><button class="p" id="oapply" type="button">整理收件箱</button>
+<label class="ck"><input type="checkbox" id="oauto"> 含自动来源</label><span id="omsg" class="meta"></span></div>
+<div id="oplanv" class="tbl" style="margin-top:8px"></div></div>
+<div class="card"><h3>AI 标签建议 <span class="meta" id="scount"></span></h3>
+<p class="meta">让模型阅读索引内容（摘要、图片描述、全文节选），从已有标签里挑选或提出新标签。建议需要你确认后才会生效（来源记为 AI 建议）。</p>
+<div class="row"><input id="sq" class="grow" placeholder="限定范围：搜索词（留空 = 最近未打标签的文件）"><input id="sn" type="number" min="1" max="500" value="20" style="width:80px" aria-label="数量">
+<button class="s" id="srun" type="button">生成建议</button><button class="s" id="sref" type="button">刷新</button></div>
+<div id="slist" style="margin-top:8px"></div></div>
+<div class="card"><h3>标签规则</h3>
+<p class="meta">规则 = 保存的搜索 + 标签。每次索引后自动重算：新文件自动打上，不再匹配的自动去掉。标签可用占位符：<span id="rph"></span></p>
+<div id="rlist" class="tbl"></div>
+<details id="redit"><summary>新建 / 编辑规则</summary>
+<input type="hidden" id="rid"><label for="rname">名称</label><input id="rname" style="width:100%">
+<label for="rquery">搜索词（同搜索语法，可留空）</label><input id="rquery" style="width:100%">
+<div class="row"><div class="grow"><label for="runder">目录（under，每行一个）</label><textarea id="runder" rows="2"></textarea></div>
+<div><label for="rext">后缀</label><input id="rext" size="14" placeholder="jpg,png"></div>
+<div><label for="rfield">字段</label><select id="rfield"><option value="all">全部</option><option value="name">文件名</option><option value="path">路径</option><option value="content">内容</option><option value="fast">文件名+路径</option></select></div></div>
+<div class="row"><div><label for="rtag">需有标签</label><input id="rtag" size="18" list="taglist"></div><div><label for="rnot">排除标签</label><input id="rnot" size="18" list="taglist"></div>
+<div><label for="rregex">路径正则</label><input id="rregex" size="18"></div></div>
+<label for="rtags">打的标签（每行一个）</label><textarea id="rtags" rows="2" placeholder="人物/永雏塔菲&#10;项目/{1}"></textarea>
+<div class="row" style="margin-top:8px"><button class="s" id="rprev" type="button">预览匹配</button><button class="p" id="rsave" type="button">保存并运行</button><button class="s" id="rnew" type="button">清空</button><span id="rmsg" class="meta"></span></div>
+<div id="rprevv" class="tbl"></div></details></div>
+<div class="card"><h3>标签管理</h3><p class="meta">重命名可以移动整个子树（如 <code>收藏</code> → <code>状态/收藏</code>）；目标已存在时会合并。规则里的标签会一起更新。</p>
+<div class="row"><input id="tfrom" placeholder="原标签" list="taglist"><span>→</span><input id="tto" placeholder="新标签"><button class="s" id="tmv" type="button">重命名/合并</button>
+<button class="s" id="tdel" type="button">删除原标签</button><a class="s" href="/api/tags/export" download="filedex-tags.json">导出备份</a><span id="tmsg" class="meta"></span></div></div>
+</section>
+<section id="t-agent" class="hide">
+<div class="agent-top"><form class="card" id="agent-form"><div class="row"><input class="grow" id="agent-q" placeholder="描述要找的文件、内容或筛选条件，也可以继续追问" aria-label="向 Agent 提问"><button class="p" id="agent-go">发送</button><button class="s hide" type="button" id="agent-stop">停止</button></div></form>
+<div class="agent-tabs"><button class="s" data-agent-tab="chat" aria-current="page">对话</button><button class="s" data-agent-tab="files">找到的文件 <span id="agent-count">0</span></button><span class="spacer"></span><button class="s" id="agent-clear" type="button">清除对话</button></div></div>
+<div id="agent-chat"><div id="agent-feed"><div class="card agent-empty">输入问题后，Agent 会查询索引并展示调用过程。</div></div></div>
+<div id="agent-files" class="hide"><div class="card" id="agent-file-list"><div class="agent-empty">查询到的文件会显示在这里。</div></div><div class="row" id="agent-file-pages" style="justify-content:center"></div></div>
+</section>
+<section id="t-files" class="hide"><div class="card">
+<div class="row"><button class="s" id="fup">↑ 上一级</button><button class="s" id="froots">索引目录</button><b id="fcwd" class="grow" style="word-break:break-all;font-family:ui-monospace,monospace;font-size:13px"></b></div>
+<div id="fl" style="margin-top:8px"></div></div></section>
+<section id="t-status" class="hide"><div class="card"><div class="row">
+<button class="p" id="reidx">开始索引</button><button class="s" id="retry">重试失败项</button><button class="s" id="stop">停止当前任务</button><button class="s" id="refresh">刷新</button><button class="s" id="clear">清除全部索引</button><span id="smsg" class="meta"></span></div>
+<div id="st" class="tbl" style="margin-top:12px"></div></div>
+<div class="card"><h3 style="margin-top:0">控制台</h3><pre id="con" style="height:260px;overflow:auto;margin:0;padding:8px;background:#222;color:#ddd;font-size:12px;white-space:pre-wrap;word-break:break-all;border-radius:6px"></pre></div>
+<div class="card"><h3 style="margin-top:0">最近错误</h3><div id="errs" class="tbl"></div></div>
+<div class="card"><h3 style="margin-top:0">最近跳过</h3><div class="meta" style="margin-bottom:6px">跳过的扩展名（全部）</div><div id="skip-exts"></div><div id="skipped" class="tbl" style="margin-top:12px"></div></div></section>
+<section id="t-config" class="hide"><div class="card"><h3 style="margin-top:0">模型服务（LLM providers）</h3>
+<p class="meta">所有用到模型的地方（Agent、图片/代码摘要插件、标签建议）都从这里选择服务。兼容 OpenAI Chat Completions，Base URL 含 <code>/v1</code>，自部署（vLLM / Ollama / LM Studio / new-api 等）同样可用。</p>
+<div id="provs"></div><div class="row" style="margin-top:8px"><button class="s" id="padd" type="button">添加服务</button>
+<label class="ck">默认服务 <select id="pdef"></select></label></div>
+<h4>使用方</h4><div id="pusers" class="eg"></div></div>
+<div class="card"><h3 style="margin-top:0">文件库</h3>
+<label for="lroot">库根目录（按类型平铺；需同时在“索引目录”里）</label><input id="lroot" style="width:100%" placeholder="/home/you/Storage">
+<div class="row"><label class="ck"><input type="checkbox" id="lauto"> 定时索引前自动整理收件箱（及自动来源）</label>
+<div><label for="lsettle">文件静置分钟（仍在写入的文件先跳过）</label><input id="lsettle" type="number" min="0" style="width:90px"></div></div>
+<label for="lcats">类别（JSON，按顺序匹配后缀；可新增类别，改后用“整理”页或 <code>filedex library apply --rebalance</code> 重新归位）</label><textarea id="lcats" rows="6"></textarea>
+<label for="vdir">符号链接视图目录（可选；按标签生成软链接树，供 Finder/Samba/openlist 浏览）</label><input id="vdir" style="width:100%" placeholder="/home/you/Storage-Views">
+<label class="ck"><input type="checkbox" id="vauto"> 每次索引后自动重建视图</label></div>
+<div class="card"><h3 style="margin-top:0">API Token（App / 脚本）</h3>
+<p class="meta">请求头 <code>Authorization: Bearer &lt;token&gt;</code>，权限等同登录（但不能改设置）。Token 只显示一次。</p>
+<div id="toks" class="tbl"></div><div class="row" style="margin-top:8px"><input id="tokname" placeholder="名称，如 iPhone"><button class="s" id="tokadd" type="button">创建</button></div><pre id="toknew" class="hide"></pre></div>
+<div class="card">
+<h3 style="margin-top:0">Agent</h3>
+<p class="meta">服务和模型在“模型服务 → 使用方”里选择（需要支持工具调用）。</p>
+<div class="row"><div><label for="agent-reasoning">推理强度</label><select id="agent-reasoning"><option value="">跟随模型默认</option><option value="none">关闭（none）</option><option value="minimal">极低</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">超高</option><option value="max">最大</option></select></div>
+<div><label for="agent-tokens">输出 Token 上限</label><input id="agent-tokens" type="number" min="256" max="20000" step="1" value="3000" style="width:115px"></div>
+
+<div><label for="agent-temperature">Temperature（留空不发送）</label><input id="agent-temperature" type="number" min="0" max="2" step="0.1" placeholder="默认" style="width:100px"></div></div>
+<p class="meta">推理强度会发送 reasoning_effort；部分模型不支持 none 或 temperature。只有接口实际返回推理文本时，过程里才会显示推理内容。</p>
+<label for="agent-extra">额外请求参数 JSON（适配供应商专有设置，例如是否启用推理；不能覆盖模型、消息和工具）</label><textarea id="agent-extra" rows="3" placeholder="{}"></textarea>
+<hr style="border:0;border-top:1px solid var(--line);margin:22px 0">
+<label for="roots">索引目录（每行一个）</label><textarea id="roots" rows="4"></textarea>
+<label for="exclude">排除（每行一个 glob，匹配文件名，含 / 时匹配路径）</label><textarea id="exclude" rows="5"></textarea>
+<div class="row"><div><label for="conc">并发数</label><input id="conc" type="number" min="1" max="16" size="4"></div>
+<div><label for="intv">定时扫描间隔（分钟，0=关闭）</label><input id="intv" type="number" min="0" size="6"></div></div>
+<details><summary>高级：完整配置 JSON</summary><label for="raw">完整配置 JSON（ext_map 设置后缀使用哪个插件；插件敏感参数显示为 __unchanged__ 表示保持原值）</label>
+<textarea id="raw" rows="22"></textarea></details>
+</div>
+<h3>插件</h3><div id="pl"></div>
+<div class="card"><h3 style="margin-top:0">后缀 → 插件</h3><p class="meta">选中的就是该后缀使用的插件；“不提取”只索引文件名等元数据。</p>
+<div id="em"></div><div class="row" style="margin-top:8px"><input id="newext" placeholder="新增后缀 如 .epub" size="14" aria-label="新增后缀"><button class="s" id="addext">添加</button></div></div>
+<div class="row" style="margin-bottom:16px;position:sticky;bottom:0;background:var(--bg);padding:8px 0"><button class="p" id="save">保存设置</button><span id="cmsg"></span></div></section>
+</main></div>
+<div id="dlg" class="hide" role="dialog" aria-modal="true" aria-labelledby="dt">
+<div class="card"><div class="row"><b id="dt" class="grow" style="word-break:break-all"></b><button class="s" id="dclose">关闭</button></div>
+<div class="row" id="dact" style="margin:8px 0"></div>
+<div class="tagedit"><div id="dtags"></div><div class="row"><input id="dtag-in" class="grow" placeholder="添加标签，如 人物/永雏塔菲（回车）" list="taglist" aria-label="添加标签"><button class="s" id="dtag-add" type="button">添加</button><button class="s" id="dtag-ai" type="button">AI 建议</button></div><div id="dsugg"></div></div>
+<details><summary>属性</summary><div id="dm" class="tbl"></div></details>
+<label for="db">索引内容（手动编辑后状态为 manual，扫描与提取不会覆盖；“立即索引”会恢复自动提取）</label>
+<pre id="dbv"></pre><datalist id="taglist"></datalist><textarea id="db" rows="14" class="hide"></textarea><p id="dmsg" class="meta" role="status"></p></div></div>
+<script src="/app.js"></script></body></html>

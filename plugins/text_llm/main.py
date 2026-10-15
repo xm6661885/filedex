@@ -1,16 +1,16 @@
 """LLM summary of code-like text files; full text kept by default (strict substring search)."""
-import importlib.util, os, sys
+import importlib.util, os
+
+from filedex import llm  # options["llm"] = resolved provider settings (injected by discovery)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
-from _shared import llm  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("filedex_text_decode", os.path.join(os.path.dirname(HERE), "text", "main.py"))
 _text = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_text)
 
 
 def check(options):
-    return llm.check(options)
+    return llm.check(options.get("llm"))
 
 
 def extract(path, options):
@@ -20,7 +20,7 @@ def extract(path, options):
     if len(content.strip()) < int(options.get("min_chars", 200)):
         return content  # too small to be worth an API call
     snippet = content[: int(options.get("max_input_chars", 12000))]
-    summary = llm.chat(options, options["prompt"].format(path=path, content=snippet), max_tokens=400)
+    summary = llm.chat(options["llm"], options["prompt"].format(path=path, content=snippet), max_tokens=400)
     if options.get("include_full_text", True):
         return f"【LLM 概括】{summary}\n\n{content}"
     return f"【LLM 概括】{summary}"

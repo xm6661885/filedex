@@ -1,11 +1,13 @@
 ---
 name: filedex
-description: 本机文件索引搜索（类似 Spotlight）。按文件名/路径/文本内容/音频标签/图片 AI 描述做严格子串搜索，并可按后缀、目录、大小、修改时间过滤。当需要在本机找文件、找"哪个文件里写了 X"、找某首歌/某张图，或在 grep/find 太慢、范围太大时使用。
+description: 本机文件索引搜索与标签库（类似 Spotlight + 标签虚拟文件夹）。按文件名/路径/文本内容/音频标签/图片 AI 描述做严格子串搜索，按层级标签（人物/主题/来源/合集…）浏览，并可按后缀、目录、大小、修改时间过滤；也能给文件打标签、写标签规则、把文件放进 ~/Storage 文件库。当需要在本机找文件、找"哪个文件里写了 X"、找某首歌/某张图、按人物或主题找一类文件、给文件分类打标签，或在 grep/find 太慢、范围太大时使用。
 ---
 
 # filedex
 
 `filedex` 查询本机预先建好的 SQLite 索引（由 systemd 用户服务 `filedex` 定时增量更新），速度比 find/grep 快得多。项目：`/home/xm666/filedex`，配置：`~/.config/filedex/config.json`。
+
+文件库 `~/Storage` 按**类型平铺**（Pictures/Videos/Music/Documents/Software/Archives/Projects/Others，Projects 下每个项目保持整个文件夹）；人物、主题、来源、合集等分类全部是**层级标签**（如 `人物/永雏塔菲`、`来源/小红书`、`合集/广东城际开通`），不要按文件夹路径猜分类，用 `-t` 按标签找。设计说明见 `docs/LIBRARY.md`。
 
 ## 搜索
 
@@ -44,12 +46,30 @@ filedex search -l -0 -e log --min-size 1G | xargs -0 ls -l   # NUL 分隔路径
 filedex search --snippet-len 60 关键词       # 更长的命中片段
 ```
 
+### 标签（虚拟文件夹）
+
+```sh
+filedex tag tree                      # 所有维度及文件数（-d 2 限深度；可带搜索词/过滤，只统计命中的文件）
+filedex tag tree -p 人物              # 某个标签下的子标签
+filedex search -t 人物/永雏塔菲 -e gif   # 有该标签或其子标签的文件；-t 可重复（AND），-T 排除，--tagged no 未打标签
+filedex search --show-tags 关键词      # 结果下显示标签（--json 结果里自带 tags）
+filedex tag show FILE                 # 某文件的标签及来源（manual/import/llm/规则名）
+filedex tag add FILE... -t 主题/旅行 -t 人物/我   # FILE 可为路径或 id
+filedex tag rm FILE -t 主题/旅行
+filedex tag bulk 发票 -e pdf --add 类型/发票     # 给所有搜索结果加/减标签（--remove）
+filedex tag mv 收藏 状态/收藏          # 重命名/移动子树，目标已存在则合并；规则同步更新
+filedex rule ls | rule preview ... | rule add -N 名称 [搜索词与过滤] --add '标签/{1}'   # 规则：保存的搜索，索引后自动同步标签
+filedex suggest run -n 20 | suggest ls | suggest accept FILE   # AI 标签建议（需确认才生效）
+```
+
+打标签前先 `filedex tag tree` 看已有词汇，优先复用已有标签；批量分类优先写规则（会自动维护），而不是逐个手动打。
+
 ### 聚合（先摸清分布再细查）
 
 ```sh
 filedex facet 发票                    # 按后缀统计命中数/总大小（facet 接受与 search 相同的过滤参数）
 filedex facet -b dir --depth 4 -e mp3 # 按目录前 N 级聚合：歌都在哪
-filedex facet -b year -e jpg -e heic  # 按年份（-b month 按月）；-b plugin / -b status / -b dir
+filedex facet -b year -e jpg -e heic  # 按年份（-b month 按月）；-b plugin / -b status / -b dir / -b tag
 ```
 
 ### 查看内容
@@ -66,4 +86,7 @@ filedex show FILE --start 4000        # 内容分页（默认显示 4000 字符�
 - `filedex status`：文件数、上次扫描、是否正在运行。`filedex errors`：提取失败列表。`filedex plugins`：插件及后缀路由。
 - 手动更新：`filedex index`（若服务正在跑会提示；加 `--wait` 等待）。服务一般已定时更新，不必手动。
 - 手动编辑过的记录状态为 `manual`，扫描/提取不会覆盖（Web UI 的“立即索引”可恢复自动提取）。
+- 文件库：`filedex library status`；新文件放进 `~/Storage/Inbox/` 后 `filedex library plan --inbox` 预览、`apply --inbox` 按类型归位（子文件夹名变成 `合集/…` 标签）。导入其他目录：`filedex library plan PATH -t 来源/xx`（默认复制）。每次 apply 都有日志，`filedex library journals` / `undo` 可撤销。**移动/删除用户文件前先 plan 给用户确认。**
+- 文件在库内移动/改名后，下次扫描会识别并保留标签和 AI 描述。
+- 模型服务统一在 `llm.providers`（`filedex llm ls` / `llm test`）。HTTP API 文档：`docs/API.md`（App 用 `filedex token create 名称` 生成 Bearer token）。
 - Web UI：https://filedex.xm728070.dpdns.org （密码在配置文件里，不要在聊天中输出 api_key）。

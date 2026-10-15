@@ -15,18 +15,13 @@
     ".avif"
   ],
   "options": {
-    "base_url": "",
-    "api_key": "",
+    "provider": "",
     "model": "",
     "max_side": 1024,
     "jpeg_quality": 80,
     "min_bytes": 10240,
-    "timeout": 120,
-    "retries": 3,
     "prompt": "用中文简洁描述这张图片：主体、场景、可见文字（原样转写）、显著物体与颜色。只输出描述，不超过200字。"
   },
   "max_concurrency": 2,
-  "secrets": [
-    "api_key"
-  ]
+  "llm": true
 }

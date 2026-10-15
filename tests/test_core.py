@@ -1,0 +1,398 @@
+"""End-to-end tests on a scratch tree. Run: .venv/bin/python -m unittest discover -s tests
+
+Each test class gets its own FILEDEX_CONFIG_DIR / roots / db under a temp dir (set before
+filedex modules read the environment), and a tiny local HTTP server stands in for the LLM.
+"""
+import http.server, json, os, shutil, socketserver, sys, tempfile, threading, time, unittest
+
+TMP = tempfile.mkdtemp(prefix="fdx-test-")
+os.environ["FILEDEX_CONFIG_DIR"] = os.path.join(TMP, "cfg")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from filedex import config, db, library, llm, tags, tokens  # noqa: E402
+from filedex.indexer import Indexer  # noqa: E402
+
+
+# ---------------------------------------------------------------- fake OpenAI-compatible endpoint
+class FakeLLM(http.server.BaseHTTPRequestHandler):
+    reply = '["人物/测试员", "主题/单元测试"]'
+    calls = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeLLM.calls.append(body)
+        out = json.dumps({"choices": [{"message": {"content": FakeLLM.reply}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def start_llm():
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), FakeLLM)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def write(path, data=b"x", mtime=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if isinstance(data, bytes) else "w") as f:
+        f.write(data)
+    if mtime:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.llm = start_llm()
+
+    def setUp(self):  # fresh tree + db per test
+        self.dir = tempfile.mkdtemp(dir=TMP)
+        self.src = os.path.join(self.dir, "src")
+        self.lib = os.path.join(self.dir, "Storage")
+        url = f"http://127.0.0.1:{self.llm.server_address[1]}/v1"
+        self.cfg = config._merge(config.DEFAULT, {
+            "db_path": os.path.join(self.dir, "index.db"),
+            "roots": [self.lib],
+            "plugin_dirs": [os.path.join(config.REPO, "plugins")],
+            "plugins": {"image_llm": {"enabled": False}, "text_llm": {"enabled": False},
+                        "office": {"enabled": False}},
+            "llm": {"default": "fake", "providers": {"fake": {"base_url": url, "api_key": "k", "model": "m",
+                                                              "retries": 1}}},
+            "library": {"root": self.lib, "settle_minutes": 0, "reserve_mb": 0},
+        })
+        os.makedirs(self.lib, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.llm.shutdown()
+        cls.llm.server_close()
+
+    def index(self):
+        return Indexer(self.cfg, log=lambda m: None).run()
+
+    def con(self):
+        return db.connect(self.cfg["db_path"])
+
+    def fid(self, path):
+        c = self.con()
+        try:
+            r = c.execute("SELECT id FROM files WHERE path=?", (path,)).fetchone()
+            return r[0] if r else None
+        finally:
+            c.close()
+
+
+# ---------------------------------------------------------------- tags
+class TagTests(Base):
+    def test_tree_rename_delete(self):
+        a = write(os.path.join(self.lib, "Documents", "a.md"), "hello world alpha")
+        b = write(os.path.join(self.lib, "Documents", "b.md"), "hello beta")
+        self.index()
+        c = self.con()
+        fa, fb = self.fid(a), self.fid(b)
+        tags.add(c, [fa], ["人物/永雏塔菲/表情", "主题/测试"])
+        tags.add(c, [fb], ["人物/晴小姐"])
+        c.commit()
+        # hierarchy: parent counts include descendants, de-duplicated per file
+        top = {x["name"]: x["count"] for x in tags.tree(c)["children"]}
+        self.assertEqual(top["人物"], 2)
+        self.assertEqual(top["主题"], 1)
+        sub = {x["label"]: x["count"] for x in tags.tree(c, "人物")["children"]}
+        self.assertEqual(sub, {"永雏塔菲": 1, "晴小姐": 1})
+        # search by parent tag matches descendants; unknown tag matches nothing
+        self.assertEqual(len(db.search(c, "", tags=["人物"])), 2)
+        self.assertEqual(len(db.search(c, "", tags=["人物/永雏塔菲"])), 1)
+        self.assertEqual(len(db.search(c, "", tags=["不存在"])), 0)
+        self.assertEqual(len(db.search(c, "hello", not_tags=["人物/晴小姐"])), 1)
+        self.assertEqual(tags.tree(c)["untagged"], 0)
+        # case-insensitive, whitespace-normalized names
+        tags.add(c, [fb], [" 人物 / 永雏塔菲 "]); c.commit()
+        self.assertEqual(len(db.search(c, "", tags=["人物/永雏塔菲"])), 2)
+        # rename merges into an existing tag, rules follow
+        rid = tags.save_rule(c, {"name": "r", "query": "beta", "tags": ["人物/晴小姐"]})
+        tags.rename(c, "人物/晴小姐", "人物/永雏塔菲"); c.commit()
+        self.assertEqual(json.loads(c.execute("SELECT tags FROM rules WHERE id=?", (rid,)).fetchone()[0]),
+                         ["人物/永雏塔菲"])
+        self.assertIsNone(db.tag_index(c).id("人物/晴小姐"))
+        # moving a subtree under a new parent
+        tags.rename(c, "人物/永雏塔菲", "角色/虚拟主播/永雏塔菲"); c.commit()
+        self.assertIsNotNone(db.tag_index(c).id("角色/虚拟主播/永雏塔菲/表情"))
+        self.assertEqual(len(db.search(c, "", tags=["角色"])), 2)
+        with self.assertRaises(ValueError):
+            tags.rename(c, "角色", "角色/x")
+        # delete removes the subtree and prunes now-empty parents
+        tags.delete(c, "角色"); c.commit()
+        self.assertEqual(len(db.search(c, "", tags=["角色"])), 0)
+        self.assertEqual({r[0] for r in c.execute("SELECT name FROM tags")}, {"主题", "主题/测试"})
+        # pinned tags survive without files
+        tags.set_meta(c, "状态/待整理", color="#ff8800"); tags.prune(c); c.commit()
+        self.assertIsNotNone(db.tag_index(c).id("状态/待整理"))
+        c.close()
+
+    def test_rules_sync_and_templates(self):
+        p1 = write(os.path.join(self.lib, "Pictures", "taffy_1.png"), b"1")
+        p2 = write(os.path.join(self.lib, "Pictures", "other.png"), b"22")
+        p3 = write(os.path.join(self.lib, "Projects", "Demo", "src", "main.py"), "print(1)")
+        self.index()
+        c = self.con()
+        rid = tags.save_rule(c, {"name": "taffy", "query": "taffy", "filters": {"field": "name"},
+                                 "tags": ["人物/永雏塔菲"]})
+        rid2 = tags.save_rule(c, {"name": "projects", "filters": {"under": [os.path.join(self.lib, "Projects")]},
+                                  "tags": ["项目/{1}", "格式/{ext}"]})
+        res = tags.run_rules(c)
+        self.assertTrue(all("error" not in r for r in res), res)
+        self.assertEqual([x["path"] for x in db.search(c, "", tags=["人物/永雏塔菲"])], [p1])
+        self.assertEqual([x["path"] for x in db.search(c, "", tags=["项目/Demo"])], [p3])
+        self.assertEqual([x["path"] for x in db.search(c, "", tags=["格式/py"])], [p3])
+        # file stops matching -> rule tag removed; manual tag on the same tag survives
+        tags.add(c, [self.fid(p1)], ["人物/永雏塔菲"]); c.commit()
+        os.rename(p2, os.path.join(self.lib, "Pictures", "taffy_2.png"))
+        c.close(); self.index(); c = self.con()
+        self.assertEqual(len(db.search(c, "", tags=["人物/永雏塔菲"])), 2)
+        c.execute("UPDATE rules SET enabled=0 WHERE id=?", (rid,)); c.commit()
+        tags.run_rules(c)
+        names = [x["name"] for x in db.search(c, "", tags=["人物/永雏塔菲"])]
+        self.assertEqual(names, ["taffy_1.png"])  # only the manual link remains
+        # validation
+        with self.assertRaises(ValueError):
+            tags.save_rule(c, {"name": "all", "tags": ["x"]})
+        with self.assertRaises(ValueError):
+            tags.save_rule(c, {"name": "bad", "query": "a", "tags": ["x/{nope}"]})
+        with self.assertRaises(ValueError):
+            tags.save_rule(c, {"name": "need under", "query": "a", "tags": ["x/{1}"]})
+        prev = tags.preview_rule(c, {"name": "p", "filters": {"ext": ["py"]}, "tags": ["t/{stem}"]})
+        self.assertEqual(prev["count"], 1)
+        self.assertEqual(prev["sample"][0]["tags"], ["t/main"])
+        tags.delete_rule(c, rid2); c.commit()
+        self.assertEqual(len(db.search(c, "", tags=["项目"])), 0)
+        c.close()
+
+    def test_suggestions(self):
+        p = write(os.path.join(self.lib, "Documents", "note.md"), "关于单元测试的笔记 " * 10)
+        self.index()
+        FakeLLM.reply = '好的：["人物/测试员", "主题/单元测试", "主题/单元测试"]'
+        st = tags.suggest(self.cfg, [self.fid(p)])
+        self.assertEqual(st["suggested"], 2)
+        prompt = FakeLLM.calls[-1]["messages"][0]["content"]
+        self.assertIn("note.md", prompt)
+        self.assertIn("关于单元测试", prompt)
+        c = self.con()
+        pend = tags.pending(c)
+        self.assertEqual(pend["total"], 1)
+        self.assertEqual(tags.resolve_suggestions(c, True, self.fid(p), ["主题/单元测试"]), 1)
+        self.assertEqual(tags.resolve_suggestions(c, False, self.fid(p)), 1)
+        c.commit()
+        ft = tags.of_file(c, self.fid(p))
+        self.assertEqual([(t["tag"], t["sources"]) for t in ft], [("主题/单元测试", ["llm"])])
+        self.assertEqual(tags.pending(c)["total"], 0)
+        c.close()
+
+    def test_export_import(self):
+        p = write(os.path.join(self.lib, "Documents", "exp.txt"), "export me")
+        self.index()
+        c = self.con()
+        tags.add(c, [self.fid(p)], ["主题/导出"]); tags.set_meta(c, "主题/导出", icon="📦")
+        tags.save_rule(c, {"name": "exp", "query": "export", "tags": ["主题/规则"]})
+        c.commit()
+        data = tags.export(c)
+        tags.delete(c, "主题"); c.execute("DELETE FROM rules"); c.commit()
+        r = tags.import_(c, json.loads(json.dumps(data)))
+        c.commit()
+        self.assertEqual(r["missing_files"], 0)
+        tags.run_rules(c)
+        self.assertEqual({t["tag"] for t in tags.of_file(c, self.fid(p))}, {"主题/导出", "主题/规则"})
+        self.assertEqual(c.execute("SELECT icon FROM tags WHERE name='主题/导出'").fetchone()[0], "📦")
+        c.close()
+
+
+# ---------------------------------------------------------------- indexer move detection
+class MoveTests(Base):
+    def test_move_keeps_tags_and_content(self):
+        p = write(os.path.join(self.lib, "Inbox", "doc.md"), "unique content zeta")
+        self.index()
+        c = self.con()
+        fid = self.fid(p)
+        tags.add(c, [fid], ["主题/移动"]); c.commit(); c.close()
+        Indexer(self.cfg).manual_edit(p, "manual body zeta")
+        # move + rename (same size/mtime/ext, unique) and a plain move
+        dst = os.path.join(self.lib, "Documents", "renamed.md")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.rename(p, dst)
+        s = self.index()
+        self.assertEqual(s["moved"], 1, s)
+        c = self.con()
+        r = c.execute("SELECT f.id, f.status, fts.body FROM files f JOIN fts ON fts.rowid=f.id WHERE f.path=?",
+                      (dst,)).fetchone()
+        self.assertEqual(r["status"], "manual")
+        self.assertEqual(r["body"], "manual body zeta")
+        self.assertEqual([t["tag"] for t in tags.of_file(c, r["id"])], ["主题/移动"])
+        self.assertIsNone(c.execute("SELECT 1 FROM files WHERE path=?", (p,)).fetchone())
+        c.close()
+
+    def test_ambiguous_rename_not_paired(self):
+        t = time.time() - 1000
+        a = write(os.path.join(self.lib, "Others", "a.bin"), b"same", t)
+        b = write(os.path.join(self.lib, "Others", "b.bin"), b"same", t)
+        self.index()
+        c = self.con()
+        tags.add(c, [self.fid(a)], ["x/a"]); tags.add(c, [self.fid(b)], ["x/b"]); c.commit(); c.close()
+        os.rename(a, a + "1"); os.rename(b, b + "1")  # two candidates with equal size/mtime/ext
+        s = self.index()
+        self.assertEqual(s["moved"], 0, s)
+        c = self.con()
+        self.assertEqual(c.execute("SELECT count(*) FROM file_tags").fetchone()[0], 0)
+        c.close()
+
+
+# ---------------------------------------------------------------- library
+class LibraryTests(Base):
+    def test_import_plan_apply_undo(self):
+        old = time.time() - 3600
+        write(os.path.join(self.src, "Pictures", "塔菲表情", "1.gif"), b"gif1", old)
+        write(os.path.join(self.src, "Pictures", "收藏", "1.gif"), b"gif2", old)          # name clash
+        write(os.path.join(self.src, "Pictures", "收藏", "dup.gif"), b"gif1", old)        # same bytes as 1.gif
+        write(os.path.join(self.src, "SCNU", "2026.09", "课件.pdf"), b"%PDF", old)
+        write(os.path.join(self.src, "SCNU", "README.md"), "readme", old)
+        write(os.path.join(self.src, "Projects", "App", ".git", "HEAD"), "ref", old)
+        write(os.path.join(self.src, "Projects", "App", "main.py"), "print()", old)
+        write(os.path.join(self.src, "Pictures", ".DS_Store"), b"junk", old)
+        write(os.path.join(self.src, "Pictures", "new.png"), b"fresh")                   # unsettled
+        spec = [{"path": os.path.join(self.src, "Pictures"), "tags": ["来源/旧盘"],
+                 "map": {"塔菲表情": ["人物/永雏塔菲", "类型/表情包"], "收藏": ["状态/收藏"]}, "settle_minutes": 5},
+                {"path": os.path.join(self.src, "SCNU"), "tags": ["机构/华南师范大学"], "map": {"*": ["时间/{1}"]},
+                 "exclude": ["README.md"]},
+                {"path": os.path.join(self.src, "Projects"), "projects": True, "map": {"*": ["项目/{1}"]}}]
+        p = library.plan(self.cfg, spec)
+        ops = {(o["op"], os.path.relpath(o["dst"], self.lib)): o for o in p["ops"]}
+        # breadth-first, sorted walk: 塔菲表情 (U+5854) is visited before 收藏 (U+6536)
+        self.assertEqual(ops[("copy", "Pictures/1.gif")]["src"], os.path.join(self.src, "Pictures", "塔菲表情", "1.gif"))
+        self.assertIn(("copy", "Pictures/1 (收藏).gif"), ops)  # name clash, different bytes
+        self.assertIn(("dedupe", "Pictures/1.gif"), ops)       # dup.gif: identical bytes, other name
+        self.assertNotIn(("copy", "Pictures/dup.gif"), ops)
+        self.assertIn(("copy", "Documents/课件.pdf"), ops)
+        self.assertIn(("tree", "Projects/App"), ops)
+        self.assertEqual(p["skipped"]["unsettled"], 1)
+        self.assertEqual(ops[("copy", "Documents/课件.pdf")]["tags"], ["机构/华南师范大学", "时间/2026.09"])
+        self.assertEqual(ops[("tree", "Projects/App")]["tags"], ["项目/App"])
+        r = library.apply(self.cfg, p["ops"])
+        self.assertEqual(r["errors"], 0, r)
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "Projects", "App", ".git", "HEAD")))
+        c = self.con()
+        gif = self.fid(os.path.join(self.lib, "Pictures", "1.gif"))
+        # dup.gif (收藏) had the same bytes: its tags were merged onto the kept copy
+        self.assertEqual({t["tag"] for t in tags.of_file(c, gif)},
+                         {"来源/旧盘", "人物/永雏塔菲", "类型/表情包", "状态/收藏"})
+        self.assertEqual(c.execute("SELECT origin FROM files WHERE id=?", (gif,)).fetchone()[0],
+                         os.path.join(self.src, "Pictures", "塔菲表情", "1.gif"))
+        main = self.fid(os.path.join(self.lib, "Projects", "App", "main.py"))
+        self.assertEqual([t["tag"] for t in tags.of_file(c, main)], ["项目/App"])
+        c.close()
+        # the scan afterwards keeps imported rows, tags and origins
+        self.index()
+        c = self.con()
+        self.assertEqual(len(tags.of_file(c, gif)), 4)
+        c.close()
+        # re-planning the same sources finds nothing new (origin-based idempotency)
+        p2 = library.plan(self.cfg, spec)
+        self.assertEqual([o for o in p2["ops"] if o["op"] != "dedupe"], [], p2["ops"])
+        # undo removes the copies (unchanged), keeps sources
+        library.undo(self.cfg, r["journal"])
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "Pictures", "1.gif")))
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "Projects", "App")))
+        self.assertTrue(os.path.exists(os.path.join(self.src, "Pictures", "收藏", "1.gif")))
+        c = self.con()
+        self.assertIsNone(self.fid(os.path.join(self.lib, "Pictures", "1.gif")))
+        c.close()
+
+    def test_inbox_move_and_rebalance(self):
+        cfg = self.cfg
+        library.ensure_dirs(cfg)
+        inbox = library.inbox(cfg)
+        a = write(os.path.join(inbox, "旅行", "海边.jpg"), b"jpg")
+        b = write(os.path.join(inbox, "readme.weird"), b"???")
+        self.index()
+        c = self.con()
+        tags.add(c, [self.fid(a)], ["人物/我"]); c.commit(); c.close()
+        p = library.plan(cfg, [library.inbox_spec(cfg)], settle_minutes=0)
+        r = library.apply(cfg, p["ops"])
+        self.assertEqual(r["errors"], 0, r)
+        dst = os.path.join(self.lib, "Pictures", "海边.jpg")
+        self.assertTrue(os.path.isfile(dst))
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "Others", "readme.weird")))
+        self.assertFalse(os.path.exists(os.path.join(inbox, "旅行")))  # emptied dirs removed
+        c = self.con()
+        self.assertEqual({t["tag"] for t in tags.of_file(c, self.fid(dst))}, {"人物/我", "合集/旅行"})
+        c.close()
+        # identical file dropped again: parked, not deleted, tags merged
+        again = write(os.path.join(inbox, "海边.jpg"), b"jpg")
+        self.index()
+        c = self.con(); tags.add(c, [self.fid(again)], ["主题/海"]); c.commit(); c.close()
+        r = library.apply(cfg, library.plan(cfg, [library.inbox_spec(cfg)], settle_minutes=0)["ops"])
+        self.assertEqual(r["dedupe"], 1)
+        self.assertTrue(os.path.isfile(os.path.join(inbox, library.DUP_DIR, "海边.jpg")))
+        c = self.con()
+        self.assertIn("主题/海", {t["tag"] for t in tags.of_file(c, self.fid(dst))})
+        c.close()
+        # new category: .weird files belong to Documents now
+        cats = [dict(x) for x in cfg["library"]["categories"]]
+        cats[3]["ext"] = cats[3]["ext"] + [".weird"]
+        cfg2 = {**cfg, "library": {**cfg["library"], "categories": cats}}
+        rb = library.rebalance(cfg2)
+        self.assertEqual([os.path.relpath(o["dst"], self.lib) for o in rb["ops"]], ["Documents/readme.weird"])
+        library.apply(cfg2, rb["ops"])
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "Documents", "readme.weird")))
+
+    def test_plan_requires_indexed_root(self):
+        cfg = {**self.cfg, "roots": [self.src]}
+        with self.assertRaises(ValueError):
+            library.apply(cfg, [])
+
+
+# ---------------------------------------------------------------- llm + tokens + config
+class MiscTests(Base):
+    def test_llm_resolve(self):
+        cfg = config._merge(self.cfg, {"llm": {"providers": {"local": {"base_url": "http://x/v1", "api_key": "a",
+                                                                       "model": "big", "extra_body": {"a": 1}}}}})
+        s = llm.resolve(cfg, {"provider": "local", "model": "small", "extra_body": {"b": 2}, "api_key": "evil"})
+        self.assertEqual((s["model"], s["api_key"], s["extra_body"]), ("small", "a", {"a": 1, "b": 2}))
+        self.assertEqual(llm.resolve(cfg, {})["provider"], "fake")
+        with self.assertRaises(ValueError):
+            llm.resolve(cfg, {"provider": "nope"})
+        self.assertIn("缺少", llm.check({"provider": "x", "base_url": "u"}))
+        self.assertEqual(llm.chat(llm.resolve(self.cfg), "hi"), FakeLLM.reply)
+
+    def test_tokens(self):
+        t = tokens.create("ios")
+        self.assertEqual(tokens.verify(t["token"]), t["id"])
+        self.assertIsNone(tokens.verify(t["token"] + "x"))
+        self.assertIsNone(tokens.verify("nope"))
+        self.assertTrue(tokens.revoke(t["id"]))
+        self.assertIsNone(tokens.verify(t["token"]))
+
+    def test_redact_roundtrip(self):
+        os.makedirs(config.CONFIG_DIR, exist_ok=True)
+        config.save(self.cfg)
+        red = config.redact(config.load())
+        self.assertEqual(red["llm"]["providers"]["fake"]["api_key"], "__unchanged__")
+        self.assertNotIn("secret", red["web"])
+        back = config.unredact(json.loads(json.dumps(red)))
+        self.assertEqual(back["llm"]["providers"]["fake"]["api_key"], "k")
+        self.assertEqual(back["web"]["password"], self.cfg["web"]["password"])
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

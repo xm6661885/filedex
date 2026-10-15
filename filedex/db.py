@@ -1,11 +1,17 @@
 """SQLite schema and search.
 
-files      : one row per file, metadata + extraction status
-fts        : FTS5 (trigram) over name / path / body, rowid == files.id
+files           : one row per file, metadata + extraction status (+ origin = where it was imported from)
+fts             : FTS5 (trigram) over name / path / body, rowid == files.id
+tags            : hierarchical tag tree ("人物/永雏塔菲" has parent "人物"); name is the full path
+file_tags       : (file, tag, source) — source = manual | import | llm | rule:<id>
+rules           : saved searches that keep tags in sync (filedex/tags.py)
+tag_suggestions : LLM-proposed tags waiting for review
 Trigram tokenization gives substring matching for any language (incl. CJK);
 queries shorter than 3 chars fall back to LIKE so nothing is silently missed.
 """
 import os, sqlite3, time
+
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -33,7 +39,55 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   name, path, body, tokenize='trigram case_sensitive 0'
 );
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS tags(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,  -- full path, '/'-separated
+  parent_id INTEGER,                         -- NULL = top-level dimension
+  color TEXT, icon TEXT, description TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,         -- keep even when no file uses it
+  created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tags_parent ON tags(parent_id);
+CREATE TABLE IF NOT EXISTS file_tags(
+  file_id INTEGER NOT NULL,
+  tag_id INTEGER NOT NULL,
+  source TEXT NOT NULL,                      -- manual | import | llm | rule:<id>
+  created REAL NOT NULL,
+  PRIMARY KEY(file_id, tag_id, source)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_ft_tag ON file_tags(tag_id, file_id);
+CREATE INDEX IF NOT EXISTS idx_ft_source ON file_tags(source);
+CREATE TABLE IF NOT EXISTS rules(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  query TEXT NOT NULL DEFAULT '',            -- search syntax, same as `filedex search`
+  filters TEXT NOT NULL DEFAULT '{}',        -- JSON: ext/under/tag/after/... (see tags.RULE_FILTERS)
+  tags TEXT NOT NULL,                        -- JSON list; templates {1}..{9} {name} {stem} {ext} {year} {month}
+  enabled INTEGER NOT NULL DEFAULT 1,
+  ord INTEGER NOT NULL DEFAULT 0,            -- run order (later rules may filter on earlier rules' tags)
+  last_run REAL, last_count INTEGER,
+  created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tag_suggestions(
+  file_id INTEGER NOT NULL,
+  tag TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',     -- pending | accepted | rejected
+  created REAL NOT NULL,
+  PRIMARY KEY(file_id, tag)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sugg_state ON tag_suggestions(state);
 """
+
+
+def _migrate(con):
+    if get_meta(con, "schema_version") == str(SCHEMA_VERSION):
+        return
+    cols = {r[1] for r in con.execute("PRAGMA table_info(files)")}
+    if "origin" not in cols:
+        con.execute("ALTER TABLE files ADD COLUMN origin TEXT")  # import source path
+    con.execute("CREATE INDEX IF NOT EXISTS idx_files_origin ON files(origin)")
+    set_meta(con, "schema_version", SCHEMA_VERSION)
+    con.commit()
 
 
 def connect(path, readonly=False):
@@ -50,7 +104,24 @@ def connect(path, readonly=False):
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
         con.executescript(SCHEMA)
+        _migrate(con)
     return con
+
+
+def init(path):
+    """Create/migrate the database if needed (call before read-only connections)."""
+    if os.path.exists(path):
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+            try:
+                r = con.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
+            finally:
+                con.close()
+            if r and r[0] == str(SCHEMA_VERSION):
+                return
+        except sqlite3.Error:
+            pass
+    connect(path).close()
 
 
 def get_meta(con, k, default=None):
@@ -121,10 +192,25 @@ SORTS = {"rank": None, "mtime": "f.mtime DESC", "mtime_asc": "f.mtime",
 
 def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_size=None,
            max_size=None, after=None, before=None, field="all", plugin=None, status=None,
-           include_dirs=False, dirs_only=False, regex=None, has_content=None):
-    """Shared FROM/WHERE for search() and facets(). Returns dict."""
+           include_dirs=False, dirs_only=False, regex=None, has_content=None,
+           tags=None, not_tags=None, tagged=None):
+    """Shared FROM/WHERE for search(), facets() and tag tree/rules. Returns dict.
+    tags: every listed tag must match (a tag matches its descendants too); not_tags: none
+    may match; tagged: True = has any tag, False = untagged."""
     groups = parse_query(query)
     where, args = [], []
+    if tags or not_tags:
+        tree = tag_index(con)
+        for t in tags or []:
+            ids = tree.subtree(t)
+            # unknown tag: match nothing (not silently ignore)
+            where.append(f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(ids)}))")
+        for t in not_tags or []:
+            ids = tree.subtree(t)
+            if ids:
+                where.append(f"NOT EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(ids)}))")
+    if tagged is not None:
+        where.append(("" if tagged else "NOT ") + "EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id)")
     if dirs_only:
         where.append("f.is_dir=1")
     elif not include_dirs:
@@ -190,7 +276,67 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
     return {"groups": groups, "frm": frm, "where": where, "args": args, "use_fts": use_fts}
 
 
-def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", count_cap=0, **flt):
+def _ids(ids):
+    return ",".join(str(int(i)) for i in ids) or "NULL"
+
+
+def norm_tag(name):
+    """'  人物 / 永雏塔菲/ ' -> '人物/永雏塔菲'. Raises ValueError on empty/invalid names."""
+    parts = [p.strip() for p in str(name or "").replace("\\", "/").split("/")]
+    parts = [p for p in parts if p]
+    if not parts:
+        raise ValueError("标签名为空")
+    for p in parts:
+        if len(p) > 120 or any(ord(c) < 32 for c in p):
+            raise ValueError(f"标签名无效: {p[:40]}")
+    return "/".join(parts)
+
+
+class TagIndex:
+    """In-memory snapshot of the tag tree (small: one row per tag)."""
+
+    def __init__(self, rows):
+        self.by_id = {r[0]: (r[1], r[2]) for r in rows}           # id -> (name, parent)
+        self.by_name = {r[1].lower(): r[0] for r in rows}
+        self.children = {}
+        for i, (_, par) in self.by_id.items():
+            self.children.setdefault(par, []).append(i)
+
+    def id(self, name):
+        try:
+            return self.by_name.get(norm_tag(name).lower())
+        except ValueError:
+            return None
+
+    def subtree(self, name_or_id):
+        root = name_or_id if isinstance(name_or_id, int) else self.id(name_or_id)
+        if root is None:
+            return []
+        out, stack = [], [root]
+        while stack:
+            i = stack.pop(); out.append(i); stack += self.children.get(i, [])
+        return out
+
+
+def tag_index(con):
+    return TagIndex(con.execute("SELECT id, name, parent_id FROM tags").fetchall())
+
+
+def file_tags(con, ids):
+    """{file_id: [{"tag", "sources": [...]}, ...]} for the given file ids."""
+    out = {}
+    ids = list(ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for r in con.execute(f"SELECT ft.file_id, t.name, group_concat(ft.source) FROM file_tags ft "
+                             f"JOIN tags t ON t.id=ft.tag_id WHERE ft.file_id IN ({_ids(chunk)}) "
+                             f"GROUP BY ft.file_id, t.id ORDER BY t.name", ()):
+            out.setdefault(r[0], []).append({"tag": r[1], "sources": sorted(set(r[2].split(",")))})
+    return out
+
+
+def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", count_cap=0,
+           with_tags=False, **flt):
     """Return list of dict rows. field: all|name|path|content|fast (fast = name+path only).
     Query syntax: terms ANDed, `-term` excludes, `a|b` either, "quoted" literal.
     count_cap>0: return (rows, total) where total counts matches up to count_cap."""
@@ -199,7 +345,7 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
     w = " AND ".join(b["where"])
     wsql = f"{b['frm']} {'WHERE ' + w if w else ''}"
     order = SORTS[sort]
-    sel = "f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir, f.plugin, f.status"
+    sel = "f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir, f.plugin, f.status, f.origin"
     terms = [x for neg, alts in b["groups"] if not neg for x in alts]
     if b["use_fts"]:
         snip = "NULL" if field == "fast" else f"snippet(fts, 2, '[', ']', '…', {int(snippet_len)})"
@@ -218,15 +364,28 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
     out = [dict(r) for r in rows]
     if field != "fast" and terms:
         _fill_snips(con, out, terms, snippet_len)
+    if with_tags and out:
+        ft = file_tags(con, [r["id"] for r in out])
+        for r in out:
+            r["tags"] = ft.get(r["id"], [])
     if count_cap:
         total = con.execute(f"SELECT count(*) FROM (SELECT 1 {wsql} LIMIT ?)", b["args"] + [count_cap]).fetchone()[0]
         return out, total
     return out
 
 
+def match_rows(con, query="", cols="f.id", limit=None, **flt):
+    """All rows matching query+filters (no ranking/snippets). For rules and bulk actions."""
+    b = _build(con, query, **flt)
+    w = " AND ".join(b["where"])
+    sql = f"SELECT {cols} {b['frm']} {'WHERE ' + w if w else ''}" + (f" LIMIT {int(limit)}" if limit else "")
+    return con.execute(sql, b["args"]).fetchall()
+
+
 FACETS = {"ext": "f.ext", "plugin": "coalesce(f.plugin,'-')", "status": "f.status", "dir": "f.dir",
           "year": "strftime('%Y', f.mtime, 'unixepoch', 'localtime')",
-          "month": "strftime('%Y-%m', f.mtime, 'unixepoch', 'localtime')"}
+          "month": "strftime('%Y-%m', f.mtime, 'unixepoch', 'localtime')",
+          "tag": "t.name"}  # flat per-tag counts; use tags.tree() for the rolled-up hierarchy
 
 
 def facets(con, query="", *, by="ext", limit=30, depth=None, **flt):
@@ -249,7 +408,10 @@ def facets(con, query="", *, by="ext", limit=30, depth=None, **flt):
                      key=lambda d: -d["count"])
         return res[:limit]
     w = " AND ".join(b["where"])
-    sql = (f"SELECT {key} AS k, count(*) AS n, coalesce(sum(f.size),0) AS sz {b['frm']} "
+    frm = b["frm"]
+    if by == "tag":
+        frm += " JOIN (SELECT DISTINCT file_id, tag_id FROM file_tags) ftx ON ftx.file_id=f.id JOIN tags t ON t.id=ftx.tag_id"
+    sql = (f"SELECT {key} AS k, count(*) AS n, coalesce(sum(f.size),0) AS sz {frm} "
            f"{'WHERE ' + w if w else ''} GROUP BY k ORDER BY n DESC LIMIT ?")
     return [{"key": r["k"], "count": r["n"], "size": r["sz"]}
             for r in con.execute(sql, kargs + b["args"] + [limit])]

@@ -2,15 +2,28 @@
 
 Phase 1 (scan): walk roots with os.scandir, upsert metadata in batches.
   Files whose (size, mtime) changed — or whose plugin assignment changed —
-  are reset to 'pending'. Rows not seen in this generation are deleted.
+  are reset to 'pending'. After a complete walk, vanished rows are paired with
+  new rows (same name+size+mtime, or a unique size+mtime+ext = rename) and their
+  extracted content, manual edits and tags move over (no re-extraction, no lost
+  tags). Remaining rows not seen in this generation are deleted.
 Phase 2 (extract): pending rows are fed to a bounded thread pool; a single
   writer (this thread) commits results in batches. Resumable: an interrupted
   run just leaves rows 'pending' for next time.
+Phase 3 (rules): tag rules are recomputed (filedex/tags.py); optional views export.
 """
-import fnmatch, os, queue, signal, sys, threading, time, traceback
+import fnmatch, os, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
 
-from . import db, plugins
+from . import db, plugins, tags
+
+
+def drop_rows(con, ids):
+    """Delete file rows and everything hanging off them."""
+    if not ids:
+        return
+    q = db._ids(ids)
+    for t, c in (("fts", "rowid"), ("file_tags", "file_id"), ("tag_suggestions", "file_id"), ("files", "id")):
+        con.execute(f"DELETE FROM {t} WHERE {c} IN ({q})")
 
 
 class Indexer:
@@ -21,9 +34,14 @@ class Indexer:
         self.stop = threading.Event()
         self.plugins, self.ext_map = plugins.discover(cfg)
         self.excl = cfg.get("exclude", [])
+        self.views_dir = (cfg.get("views") or {}).get("dir") or None
 
     # ---------- helpers
     def _excluded(self, path, name):
+        if name.startswith(".fdx-"):
+            return True  # library temp/staging files
+        if self.views_dir and (path == self.views_dir or path.startswith(self.views_dir + "/")):
+            return True  # symlink views are generated from the index
         if not self.cfg.get("index_hidden", True) and name.startswith("."):
             return True
         for pat in self.excl:
@@ -81,6 +99,7 @@ class Indexer:
         bs = self.cfg.get("batch_size", 200)
         n = changed = 0
         batch = []
+        new_ids = []  # files inserted by this scan (move-detection candidates)
 
         def flush():
             nonlocal changed
@@ -106,6 +125,8 @@ class Indexer:
                 if not has_fts:
                     con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,'')", (fid, name, p))
                     changed += 1
+                    if not is_dir:
+                        new_ids.append(fid)
                 elif stt in ("pending", "skip"):
                     # content stale/irrelevant: clear body now, extract later
                     con.execute("UPDATE fts SET body='' WHERE rowid=? AND body!=''", (fid,))
@@ -131,17 +152,127 @@ class Indexer:
         if self.stop.is_set():
             db.set_meta(con, "scan_state", "interrupted"); con.commit()
             return {"scanned": n, "interrupted": True}
+        moved = self._match_moves(con, gen, new_ids)
         # delete vanished rows (only when the scan completed)
         gone = [r[0] for r in con.execute("SELECT id FROM files WHERE seen!=?", (gen,))]
         for i in range(0, len(gone), 500):
-            chunk = gone[i:i + 500]
-            q = ",".join("?" * len(chunk))
-            con.execute(f"DELETE FROM fts WHERE rowid IN ({q})", chunk)
-            con.execute(f"DELETE FROM files WHERE id IN ({q})", chunk)
+            drop_rows(con, gone[i:i + 500])
             con.commit()
+        if gone:
+            tags.prune(con)
         db.set_meta(con, "generation", gen)
         con.commit()
-        return {"scanned": n, "new": changed, "removed": len(gone)}
+        return {"scanned": n, "new": changed - moved, "moved": moved, "removed": len(gone) - moved}
+
+    # ---------- move detection
+    def _match_moves(self, con, gen, new_ids):
+        """Pair vanished rows with rows new in this scan; carry content/tags over."""
+        if not new_ids:
+            return 0
+        cols = "id, path, name, size, mtime, ext, plugin, status, origin, indexed_at"
+        gone = con.execute(f"SELECT {cols} FROM files WHERE seen!=? AND is_dir=0 AND size>0", (gen,)).fetchall()
+        if not gone:
+            return 0
+        new = []
+        for i in range(0, len(new_ids), 500):
+            new += con.execute(f"SELECT {cols} FROM files WHERE id IN ({db._ids(new_ids[i:i + 500])}) "
+                               "AND is_dir=0 AND size>0").fetchall()
+        k1 = lambda r: (r["name"], r["size"], int(r["mtime"]))       # moved, same name
+        k2 = lambda r: (r["size"], int(r["mtime"]), r["ext"])        # renamed (must be unique)
+        pool = {}
+        for g in gone:
+            pool.setdefault(k1(g), []).append(g)
+        pairs, rest = [], []
+        for nw in new:
+            lst = pool.get(k1(nw))
+            (pairs.append((lst.pop(), nw)) if lst else rest.append(nw))
+        left = [g for lst in pool.values() for g in lst]
+        if rest and left:
+            gk, nk = {}, {}
+            for g in left: gk.setdefault(k2(g), []).append(g)
+            for nw in rest: nk.setdefault(k2(nw), []).append(nw)
+            pairs += [(gk[k][0], v[0]) for k, v in nk.items() if len(v) == 1 and len(gk.get(k, [])) == 1]
+        for old, nw in pairs:
+            self._carry(con, old, nw, move=True)
+        con.commit()
+        if pairs and self.trace:
+            for old, nw in pairs[:50]:
+                self.trace(f"[move] {old['path']} -> {nw['path']}")
+        return len(pairs)
+
+    def _carry(self, con, old, new, move):
+        """Give `new` the content (if still valid) and tags of `old`. move=True takes them
+        (old row is about to be deleted); move=False copies (library copy import)."""
+        if old["status"] == "manual" or (old["status"] == "done" and old["plugin"] == new["plugin"]):
+            body = con.execute("SELECT body FROM fts WHERE rowid=?", (old["id"],)).fetchone()
+            con.execute("UPDATE fts SET body=? WHERE rowid=?", (body[0] if body else "", new["id"]))
+            con.execute("UPDATE files SET status=?, error=NULL, indexed_at=? WHERE id=?",
+                        (old["status"], old["indexed_at"], new["id"]))
+        if old["origin"] and not new["origin"]:
+            con.execute("UPDATE files SET origin=? WHERE id=?", (old["origin"], new["id"]))
+        if move:
+            con.execute("UPDATE OR IGNORE file_tags SET file_id=? WHERE file_id=?", (new["id"], old["id"]))
+            con.execute("UPDATE OR IGNORE tag_suggestions SET file_id=? WHERE file_id=?", (new["id"], old["id"]))
+        else:
+            con.execute("INSERT OR IGNORE INTO file_tags(file_id,tag_id,source,created) SELECT ?,tag_id,source,created "
+                        "FROM file_tags WHERE file_id=? AND source NOT LIKE 'rule:%'", (new["id"], old["id"]))
+
+    # ---------- rows written outside a scan (library import / move, uploads)
+    def register(self, con, path, origin=None, clone_path=None):
+        """Upsert the row for a file just written into a root. clone_path: indexed file
+        with identical bytes whose content and non-rule tags carry over. Returns id."""
+        st = os.stat(path)
+        name = os.path.basename(path); ext = self._ext(name)
+        pl = self.ext_map.get(ext); pname = pl.name if pl else None
+        gen = db.live_generation(con)
+        fid = con.execute(
+            "INSERT INTO files(path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,seen,origin)"
+            " VALUES(?,?,?,?,?,?,?,0,?,?,?,?) ON CONFLICT(path) DO UPDATE SET size=excluded.size,"
+            " mtime=excluded.mtime, ctime=excluded.ctime, plugin=excluded.plugin, seen=excluded.seen,"
+            " origin=coalesce(files.origin, excluded.origin),"
+            " status=CASE WHEN files.status='manual' THEN 'manual'"
+            "  WHEN files.size!=excluded.size OR files.mtime!=excluded.mtime"
+            "  OR coalesce(files.plugin,'')!=coalesce(excluded.plugin,'') THEN excluded.status"
+            "  ELSE files.status END RETURNING id",
+            (path, os.path.dirname(path), name, ext, st.st_size, st.st_mtime, st.st_ctime, pname,
+             "pending" if pname else "skip", gen, origin)).fetchone()[0]
+        if not con.execute("SELECT 1 FROM fts WHERE rowid=?", (fid,)).fetchone():
+            con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,'')", (fid, name, path))
+        if clone_path:
+            cols = "id, path, name, size, mtime, ext, plugin, status, origin, indexed_at"
+            old = con.execute(f"SELECT {cols} FROM files WHERE path=?", (clone_path,)).fetchone()
+            new = con.execute(f"SELECT {cols} FROM files WHERE id=?", (fid,)).fetchone()
+            if old and old["id"] != fid and old["size"] == new["size"]:
+                self._carry(con, old, new, move=False)
+        return fid
+
+    def register_dir(self, con, path, origin=None):
+        """Upsert a directory row (library tree import); origin marks it as imported."""
+        st = os.stat(path)
+        name = os.path.basename(path)
+        fid = con.execute(
+            "INSERT INTO files(path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,seen,origin)"
+            " VALUES(?,?,?,'',0,?,?,1,NULL,'skip',?,?) ON CONFLICT(path) DO UPDATE SET seen=excluded.seen,"
+            " origin=coalesce(files.origin, excluded.origin) RETURNING id",
+            (path, os.path.dirname(path), name, st.st_mtime, st.st_ctime, db.live_generation(con), origin)).fetchone()[0]
+        if not con.execute("SELECT 1 FROM fts WHERE rowid=?", (fid,)).fetchone():
+            con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,'')", (fid, name, path))
+        return fid
+
+    def relocate(self, con, old, new):
+        """Rows for a file or directory tree moved old -> new on disk keep their ids
+        (content, tags, origin). Returns number of rows updated."""
+        gen = db.live_generation(con)
+        n = 0
+        like = db._esc(old.rstrip("/"))[1:-1] + "/%"
+        for r in con.execute("SELECT id, path FROM files WHERE path=? OR path LIKE ? ESCAPE '\\'", (old, like)).fetchall():
+            p = new + r["path"][len(old):]
+            drop_rows(con, [x[0] for x in con.execute("SELECT id FROM files WHERE path=? AND id!=?", (p, r["id"]))])
+            con.execute("UPDATE files SET path=?, dir=?, name=?, seen=? WHERE id=?",
+                        (p, os.path.dirname(p), os.path.basename(p), gen, r["id"]))
+            con.execute("UPDATE fts SET path=?, name=? WHERE rowid=?", (p, os.path.basename(p), r["id"]))
+            n += 1
+        return n
 
     # ---------- phase 2
     def _do(self, fid, path, pname):
@@ -292,6 +423,56 @@ class Indexer:
             con.close()
         return {"id": fid, "status": stt, "error": err}
 
+    def after_index(self, con):
+        """Rules, tag backup, optional symlink views. Failures are logged, not fatal."""
+        out = {}
+        try:
+            res = tags.run_rules(con)
+            out["rules"] = {"run": len(res), "added": sum(r.get("added", 0) for r in res),
+                            "removed": sum(r.get("removed", 0) for r in res)}
+            errs = [f"{r['name']}: {r['error']}" for r in res if r.get("error")]
+            if errs:
+                out["rule_errors"] = errs
+                for e in errs:
+                    self.log(f"rule error {e}")
+            tags.backup(self.cfg, con)
+            v = self.cfg.get("views") or {}
+            if v.get("auto") and v.get("dir"):
+                from . import views
+                out["views"] = views.export(self.cfg, con)["links"]
+        except Exception as e:
+            self.log(f"after-index error: {type(e).__name__}: {e}")
+            out["after_index_error"] = str(e)
+        return out
+
+    def manual_edit(self, path, text):
+        """Replace a file's indexed body; status='manual' so scans/extraction keep it.
+        Returns {"id", "unchanged"}."""
+        path = os.path.abspath(path)
+        if not os.path.isfile(path):
+            raise ValueError("文件不存在（不能为不存在的文件创建记录）")
+        if not self.in_scope(path):
+            raise ValueError("文件被排除规则排除，扫描时会被删除")
+        st = os.stat(path); name = os.path.basename(path)
+        con = db.connect(self.cfg["db_path"])
+        try:
+            old = con.execute("SELECT f.id, fts.body FROM files f JOIN fts ON fts.rowid=f.id WHERE f.path=?",
+                              (path,)).fetchone()
+            if old is not None and (old[1] or "") == text:
+                return {"id": old[0], "unchanged": True}
+            fid = con.execute(
+                "INSERT INTO files(path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,indexed_at,seen)"
+                " VALUES(?,?,?,?,?,?,?,0,NULL,'manual',?,?) ON CONFLICT(path) DO UPDATE SET"
+                " status='manual', error=NULL, indexed_at=excluded.indexed_at, seen=excluded.seen RETURNING id",
+                (path, os.path.dirname(path), name, self._ext(name), st.st_size, st.st_mtime, st.st_ctime,
+                 time.time(), db.live_generation(con))).fetchone()[0]
+            con.execute("DELETE FROM fts WHERE rowid=?", (fid,))
+            con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,?)", (fid, name, path, text))
+            con.commit()
+            return {"id": fid, "unchanged": False}
+        finally:
+            con.close()
+
     def run(self, scan=True, extract=True, limit=None, retry_errors=False):
         con = db.connect(self.cfg["db_path"])
         summary = {}
@@ -300,6 +481,8 @@ class Indexer:
                 summary.update(self.scan(con))
             if extract and not self.stop.is_set():
                 summary.update(self.extract(con, limit=limit, retry_errors=retry_errors))
+            if not self.stop.is_set():
+                summary.update(self.after_index(con))
             summary["seconds"] = round(time.time() - float(db.get_meta(con, "last_scan_start", time.time())), 1)
             db.set_meta(con, "last_scan_end", time.time())
             db.set_meta(con, "last_scan_summary", __import__("json").dumps(summary, ensure_ascii=False))

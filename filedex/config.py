@@ -32,10 +32,52 @@ DEFAULT = {
         "text_llm": {"enabled": True},
         "image_llm": {"enabled": True},
     },
-    # Base URL includes /v1 for OpenAI-compatible APIs; /chat/completions is appended.
-    "agent": {"base_url": "", "api_key": "", "model": "",
-              "reasoning_effort": "", "max_output_tokens": 3000,
-              "token_limit_param": "max_tokens", "temperature": None, "extra_body": {}},
+    # --- LLM: one place for every model endpoint (agent, LLM plugins, tag suggestions).
+    # providers: name -> {base_url (incl. /v1), api_key, model, ...}; users pick a provider
+    # by name and may override "model". Self-hosted OpenAI-compatible servers work too.
+    "llm": {
+        "default": "default",
+        "providers": {
+            "default": {"base_url": "", "api_key": "", "model": "",
+                        "token_limit_param": "max_tokens", "timeout": 120, "retries": 3, "extra_body": {}},
+        },
+    },
+    "agent": {"provider": "", "model": "", "reasoning_effort": "", "max_output_tokens": 3000,
+              "temperature": None, "extra_body": {}},
+    "suggest": {"provider": "", "model": "", "max_tags": 6, "body_chars": 3000, "max_output_tokens": 400},
+    # --- Library: flat-by-type storage; all other structure is tags (see docs/LIBRARY.md).
+    "library": {
+        "root": "",                 # e.g. ~/Storage ; empty = library features off
+        "inbox": "Inbox",           # relative to root; files dropped here get filed by type
+        "auto_organize": False,     # file Inbox (and auto sources) before each scheduled scan
+        "settle_minutes": 10,       # skip files modified more recently (still being written)
+        "upload_max_mb": 4096,
+        "reserve_mb": 2048,         # keep this much disk free when importing/uploading
+        "project_markers": [".git", "package.json", "pyproject.toml", "setup.py", "Cargo.toml",
+                            "go.mod", "build.gradle", "build.gradle.kts", "settings.gradle",
+                            "Package.swift", "pom.xml", "CMakeLists.txt", "Makefile"],
+        # ordered; first category whose ext list matches wins; "dirs": true = whole folders (projects)
+        "categories": [
+            {"name": "Pictures", "ext": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
+                                         ".bmp", ".tif", ".tiff", ".svg", ".ico", ".raw", ".cr2", ".nef", ".arw", ".dng", ".psd"]},
+            {"name": "Videos", "ext": [".mp4", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".webm", ".wmv", ".ts", ".mts", ".3gp"]},
+            {"name": "Music", "ext": [".mp3", ".m4a", ".flac", ".wav", ".aac", ".ogg", ".oga", ".opus", ".wma",
+                                      ".ape", ".aiff", ".aif", ".mid", ".midi", ".m4b", ".dsf", ".wv"]},
+            {"name": "Documents", "ext": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pages", ".numbers",
+                                          ".key", ".odt", ".ods", ".odp", ".rtf", ".txt", ".md", ".markdown", ".csv", ".tsv",
+                                          ".epub", ".mobi", ".azw3", ".djvu", ".html", ".htm", ".json", ".xml", ".yaml", ".yml",
+                                          ".tex", ".ttf", ".otf", ".woff", ".woff2", ".sketch", ".fig", ".ai", ".xd", ".srt", ".ass", ".lrc"]},
+            {"name": "Software", "ext": [".iso", ".img", ".dmg", ".wim", ".esd", ".exe", ".msi", ".apk", ".ipa", ".deb", ".rpm",
+                                         ".appimage", ".pkg", ".vhd", ".vhdx", ".vmdk", ".qcow2"]},
+            {"name": "Archives", "ext": [".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst"]},
+            {"name": "Projects", "dirs": True},
+            {"name": "Others", "default": True},
+        ],
+        # re-runnable import sources (auto-writers etc.), same schema as a migration spec entry
+        "sources": [],
+    },
+    # materialized tag tree as symlinks for Finder/Samba/openlist browsing; dir excluded from scans
+    "views": {"dir": "", "auto": False},
     "web": {"host": "::", "port": 8768, "password": "070827", "secret": ""},
 }
 
@@ -52,16 +94,81 @@ def _merge(base, over):
     return out
 
 
+# dict-valued settings that are user-owned collections: replaced as a whole, not merged
+# with DEFAULT (otherwise a placeholder entry from DEFAULT would reappear)
+REPLACE = (("llm", "providers"),)
+
+
+def _merge_cfg(data):
+    cfg = _merge(DEFAULT, data)
+    for path in REPLACE:
+        src, dst = data, cfg
+        for k in path[:-1]:
+            src, dst = (src or {}).get(k), dst.get(k)
+        if isinstance(src, dict) and path[-1] in src:
+            dst[path[-1]] = copy.deepcopy(src[path[-1]])
+    return cfg
+
+
 def load():
     data = {}
     if os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, encoding="utf-8") as f:
             data = json.load(f)
-    cfg = _merge(DEFAULT, data)
+    cfg = _merge_cfg(data)
     cfg["roots"] = [os.path.abspath(os.path.expanduser(r)) for r in cfg["roots"]]
     cfg["db_path"] = os.path.expanduser(cfg["db_path"])
     cfg["plugin_dirs"] = [os.path.expanduser(p) for p in cfg["plugin_dirs"]]
+    lib = cfg["library"]
+    lib["root"] = os.path.abspath(os.path.expanduser(lib["root"])) if lib.get("root") else ""
+    if cfg["views"].get("dir"):
+        cfg["views"]["dir"] = os.path.abspath(os.path.expanduser(cfg["views"]["dir"]))
     return cfg
+
+
+def library_dir(cfg, name):
+    """Absolute path of a library-relative folder (inbox, category); '' if library off."""
+    root = cfg["library"].get("root")
+    return os.path.join(root, name) if root else ""
+
+
+def redact(cfg, mask="__unchanged__"):
+    """Copy of cfg with secrets masked (web password, provider api keys, plugin secrets)."""
+    from . import plugins  # local: plugins imports config
+    c = json.loads(json.dumps(cfg))
+    for p in c.get("llm", {}).get("providers", {}).values():
+        if p.get("api_key"):
+            p["api_key"] = mask
+    for name, keys in plugins.secret_keys(cfg).items():
+        p = c.get("plugins", {}).get(name, {})
+        for k in keys:
+            if p.get(k):
+                p[k] = mask
+    c["web"]["password"] = mask
+    c["web"].pop("secret", None)
+    return c
+
+
+def unredact(new):
+    """Restore masked secrets in a config posted back by the UI from the on-disk config."""
+    from . import plugins
+    raw = json.load(open(CONFIG_PATH, encoding="utf-8")) if os.path.exists(CONFIG_PATH) else {}
+    old = _merge_cfg(raw)
+    oldp = old.get("llm", {}).get("providers", {})
+    for name, p in new.get("llm", {}).get("providers", {}).items():
+        src = p.pop("_from", None) or name  # provider renamed in the UI
+        if p.get("api_key") == "__unchanged__":
+            p["api_key"] = oldp.get(src, {}).get("api_key", "")
+    for name, keys in plugins.secret_keys(old).items():
+        p = new.get("plugins", {}).get(name, {})
+        for k in keys:
+            if p.get(k) == "__unchanged__":
+                p[k] = old.get("plugins", {}).get(name, {}).get(k, "")
+    w = new.setdefault("web", {})
+    if w.get("password") in (None, "", "__unchanged__"):
+        w["password"] = old["web"]["password"]
+    w["secret"] = old["web"].get("secret") or os.urandom(24).hex()
+    return new
 
 
 def save(cfg):

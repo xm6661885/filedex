@@ -13,5 +13,6 @@ mkdir -p ~/.config/systemd/user
 cp deploy/filedex.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now filedex
+.venv/bin/python -W ignore -m unittest discover -s tests -q 2>&1 | tail -1
 systemctl --user restart filedex
 echo "installed; nginx block is in deploy/nginx.conf (appended to ~/nginx/sites.conf)"

@@ -4,12 +4,16 @@ Each plugin is a folder containing:
   plugin.json  {"name", "description", "extensions": [".txt", ...],
                 "options": {...defaults}, "max_concurrency": N (optional),
                 "priority": int (optional, higher wins when not set in ext_map),
-                "secrets": ["api_key", ...] (optional, option keys masked in UI/CLI)}
+                "secrets": ["api_key", ...] (optional, option keys masked in UI/CLI),
+                "llm": true (optional: options "provider"/"model" pick an entry of
+                             cfg.llm.providers; resolved settings arrive as options["llm"])}
   main.py      def extract(path: str, options: dict) -> str | None
                (optional) def check(options) -> str | None   # error message if unusable
 Return value is the text to index (None/"" = nothing). Raise to mark an error.
 """
 import importlib.util, json, os, threading
+
+from . import llm
 
 
 class Plugin:
@@ -45,6 +49,8 @@ class Plugin:
         return self.module().extract(path, self.options)
 
     def check(self):
+        if getattr(self, "llm_error", None):
+            return self.llm_error
         fn = getattr(self.module(), "check", None)
         return fn(self.options) if fn else None
 
@@ -64,6 +70,13 @@ def discover(cfg):
         opts = dict(cfg.get("plugins", {}).get(name, {}))
         p.enabled = bool(opts.pop("enabled", True))
         p.options.update(opts)
+        if p.manifest.get("llm"):
+            try:
+                p.options["llm"] = llm.resolve(cfg, {"provider": p.options.get("provider"),
+                                                     "model": p.options.get("model")})
+            except ValueError as e:
+                p.options["llm"] = None
+                p.llm_error = str(e)
         mc = p.options.get("max_concurrency", p.manifest.get("max_concurrency"))
         if mc:
             p.sem = threading.BoundedSemaphore(int(mc))

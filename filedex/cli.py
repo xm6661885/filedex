@@ -1,72 +1,34 @@
 """filedex command line."""
-import argparse, datetime, fcntl, json, os, signal, sys, time
+import argparse, datetime, json, os, signal, sys
 
 from . import config, db, plugins
 from .indexer import Indexer
-
-
-def lock_path(cfg):
-    return cfg["db_path"] + ".lock"
-
-
-def acquire_lock(cfg, wait=False):
-    """Only one indexer at a time (CLI or daemon). Returns fd or None."""
-    os.makedirs(os.path.dirname(cfg["db_path"]), exist_ok=True)
-    fd = os.open(lock_path(cfg), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        return fd
-    except BlockingIOError:
-        os.close(fd)
-        return None
-
-
-def parse_time(s):
-    """'2026-01-01', '2026-01-01 12:00', or relative '7d' '12h' '30m'."""
-    if s is None:
-        return None
-    s = s.strip()
-    unit = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
-    if s[-1:] in unit and s[:-1].replace(".", "").isdigit():
-        return time.time() - float(s[:-1]) * unit[s[-1]]
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.datetime.strptime(s, fmt).timestamp()
-        except ValueError:
-            pass
-    raise SystemExit(f"bad time: {s}")
-
-
-def parse_size(s):
-    if s is None:
-        return None
-    s = s.strip().upper().rstrip("B")
-    mult = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
-    if s[-1:] in mult:
-        return int(float(s[:-1]) * mult[s[-1]])
-    return int(s)
-
-
-def human(n):
-    for u in ("B", "K", "M", "G", "T"):
-        if n < 1024 or u == "T":
-            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
-        n /= 1024
+from .util import acquire_lock, human, parse_size, parse_time
 
 
 def filters(a):
     hc = {"yes": True, "no": False}.get(a.content)
-    return dict(ext=a.ext, not_ext=a.not_ext, under=a.under, exclude=a.exclude,
-                min_size=parse_size(a.min_size), max_size=parse_size(a.max_size),
-                after=parse_time(a.after), before=parse_time(a.before),
-                field="fast" if a.fast else a.field, plugin=a.plugin, status=a.status,
-                include_dirs=a.dirs, dirs_only=a.dirs_only, regex=a.regex, has_content=hc)
+    tg = {"yes": True, "no": False}.get(a.tagged)
+    try:
+        return dict(ext=a.ext, not_ext=a.not_ext, under=a.under, exclude=a.exclude,
+                    min_size=parse_size(a.min_size), max_size=parse_size(a.max_size),
+                    after=parse_time(a.after), before=parse_time(a.before),
+                    field="fast" if a.fast else a.field, plugin=a.plugin, status=a.status,
+                    include_dirs=a.dirs, dirs_only=a.dirs_only, regex=a.regex, has_content=hc,
+                    tags=a.tag, not_tags=a.not_tag, tagged=tg)
+    except ValueError as e:
+        raise SystemExit(str(e))
 
 
-def open_db(cfg):
+def open_db(cfg, write=False):
     if not os.path.exists(cfg["db_path"]):
         raise SystemExit("index not built yet: run `filedex index`")
-    return db.connect(cfg["db_path"], readonly=True)
+    db.init(cfg["db_path"])
+    return db.connect(cfg["db_path"], readonly=not write)
+
+
+def out_json(v):
+    print(json.dumps(v, ensure_ascii=False, indent=1, default=str))
 
 
 def cmd_search(a, cfg):
@@ -75,7 +37,7 @@ def cmd_search(a, cfg):
         _, total = db.search(con, " ".join(a.query), limit=0, count_cap=10 ** 9, **filters(a))
         print(total); return
     rows = db.search(con, " ".join(a.query), limit=a.limit, offset=a.offset, sort=a.sort,
-                     snippet_len=a.snippet_len, **filters(a))
+                     snippet_len=a.snippet_len, with_tags=a.json or a.jsonl or a.show_tags, **filters(a))
     for r in rows:
         r["mtime_iso"] = datetime.datetime.fromtimestamp(r["mtime"]).isoformat(timespec="seconds")
     if a.json or a.jsonl:
@@ -96,6 +58,8 @@ def cmd_search(a, cfg):
         t = datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d %H:%M")
         extra = f", {r['plugin']}" if a.verbose and r.get("plugin") else ""
         print(f"{r['path']}{'/' if r['is_dir'] else ''}  [{human(r['size'])}, {t}{extra}]")
+        if r.get("tags"):
+            print("    # " + "  # ".join(x["tag"] for x in r["tags"]))
         if r.get("snip") and not a.no_snippet:
             s = " ".join(r["snip"].split())
             if s.strip("…[] "):
@@ -115,25 +79,39 @@ def cmd_facet(a, cfg):
         print("(no results)", file=sys.stderr)
 
 
-def cmd_show(a, cfg):
-    con = db.connect(cfg["db_path"], readonly=True)
-    p = os.path.abspath(os.path.expanduser(a.path))
-    r = con.execute("SELECT f.*, fts.body FROM files f LEFT JOIN fts ON fts.rowid=f.id WHERE f.path=?",
-                    (p,)).fetchone()
+def file_id(con, ref):
+    """CLI file reference: numeric id, or a path."""
+    if str(ref).isdigit() and not os.path.exists(ref):
+        r = con.execute("SELECT id FROM files WHERE id=?", (int(ref),)).fetchone()
+    else:
+        r = con.execute("SELECT id FROM files WHERE path=?", (os.path.abspath(os.path.expanduser(ref)),)).fetchone()
     if not r:
-        raise SystemExit("not indexed: " + p)
+        raise SystemExit(f"not indexed: {ref}")
+    return r[0]
+
+
+def cmd_show(a, cfg):
+    from . import tags
+    con = open_db(cfg)
+    fid = file_id(con, a.path)
+    r = con.execute("SELECT f.*, fts.body FROM files f LEFT JOIN fts ON fts.rowid=f.id WHERE f.id=?", (fid,)).fetchone()
     d = dict(r)
     body = d.pop("body") or ""
+    d["tags"] = [t["tag"] for t in tags.of_file(con, fid)]
     if a.json:
         d["body"] = body if a.full else body[a.start:a.start + a.max_chars]
         d["body_chars"] = len(body)
         print(json.dumps(d, ensure_ascii=False, indent=1)); return
-    for k in ("path", "size", "mtime", "plugin", "status", "error", "indexed_at"):
+    for k in ("id", "path", "size", "mtime", "plugin", "status", "error", "indexed_at", "origin", "tags"):
         v = d[k]
         if k in ("mtime", "indexed_at") and v:
             v = datetime.datetime.fromtimestamp(v).isoformat(timespec="seconds")
         if k == "size":
             v = f"{v} ({human(v)})"
+        if k == "tags":
+            v = "  ".join("#" + t for t in v) or "-"
+        if k == "origin" and not v:
+            continue
         print(f"{k:11}: {v}")
     print("-" * 40)
     if a.grep:
@@ -178,8 +156,11 @@ def cmd_index(a, cfg):
 def cmd_status(a, cfg):
     if not os.path.exists(cfg["db_path"]):
         print("no index yet"); return
-    con = db.connect(cfg["db_path"], readonly=True)
+    con = open_db(cfg)
     st = db.stats(con)
+    st["tags"] = con.execute("SELECT count(*) FROM tags").fetchone()[0]
+    st["tagged_files"] = con.execute("SELECT count(DISTINCT file_id) FROM file_tags").fetchone()[0]
+    st["rules"] = con.execute("SELECT count(*) FROM rules WHERE enabled=1").fetchone()[0]
     fd = acquire_lock(cfg)
     st["indexer_running"] = fd is None
     if fd is not None:
@@ -219,14 +200,7 @@ def cmd_config(a, cfg):
     if a.action == "path":
         print(config.CONFIG_PATH)
     elif a.action == "show":
-        c = json.loads(json.dumps(cfg))
-        for name, keys in plugins.secret_keys(cfg).items():
-            p = c.get("plugins", {}).get(name, {})
-            for k in keys:
-                if p.get(k):
-                    p[k] = "***"
-        c["web"]["password"] = "***"; c["web"]["secret"] = "***"
-        print(json.dumps(c, ensure_ascii=False, indent=1))
+        print(json.dumps(config.redact(cfg, "***"), ensure_ascii=False, indent=1))
 
 
 def cmd_serve(a, cfg):
@@ -256,6 +230,9 @@ def main(argv=None):
         s.add_argument("--regex", help="Python regex (case-insensitive) on full path, applied after other filters")
         s.add_argument("--dirs", action="store_true", help="include directories")
         s.add_argument("--dirs-only", action="store_true", help="directories only")
+        s.add_argument("-t", "--tag", action="append", help="has tag (or a sub-tag), repeatable (AND)")
+        s.add_argument("-T", "--not-tag", action="append", help="does not have tag, repeatable")
+        s.add_argument("--tagged", choices=["yes", "no"], help="only files with/without any tag")
 
     s = sub.add_parser("search", aliases=["s"], help="search the index")
     add_filters(s)
@@ -269,6 +246,7 @@ def main(argv=None):
     s.add_argument("-l", "--paths", action="store_true", help="paths only")
     s.add_argument("-0", "--null", action="store_true", help="with -l: NUL-separated (xargs -0)")
     s.add_argument("-v", "--verbose", action="store_true", help="show plugin")
+    s.add_argument("--show-tags", action="store_true", help="print tags under each result")
     s.add_argument("--snippet-len", type=int, default=24, help="snippet size in tokens")
     s.add_argument("--no-snippet", action="store_true")
     s.set_defaults(fn=cmd_search)
@@ -308,6 +286,10 @@ def main(argv=None):
     s = sub.add_parser("config", help="config helpers"); s.add_argument("action", choices=["path", "show"])
     s.set_defaults(fn=cmd_config)
     sub.add_parser("serve", help="run web UI + periodic indexer (systemd)").set_defaults(fn=cmd_serve)
+
+    from . import cli_tags, cli_library
+    cli_tags.register(sub, add_filters)
+    cli_library.register(sub)
 
     a = ap.parse_args(argv)
     cfg = config.ensure()

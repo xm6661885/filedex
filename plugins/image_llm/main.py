@@ -1,9 +1,7 @@
 """Describe an image with an OpenAI-compatible chat/completions vision model."""
-import base64, io, os, sys
+import base64, io, os
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from _shared import llm  # noqa: E402
-
+from filedex import llm  # options["llm"] = resolved provider settings (injected by discovery)
 from PIL import Image, ImageOps, ExifTags
 
 try:
@@ -16,7 +14,7 @@ Image.MAX_IMAGE_PIXELS = 200_000_000
 
 
 def check(options):
-    return llm.check(options)
+    return llm.check(options.get("llm"))
 
 
 def _exif(img):
@@ -52,10 +50,10 @@ def _compress(path, max_side, quality):
 
 
 def _ask(options, jpeg):
-    return llm.chat(options, [
+    return llm.chat(options["llm"], [{"role": "user", "content": [
         {"type": "text", "text": options["prompt"]},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
-    ])
+    ]}])
 
 
 def extract(path, options):

@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import db
+from . import db, llm
 
 
 TOOLS = [
@@ -244,38 +244,36 @@ def _read(cfg, session, args, resolve):
     return result, summary + ("，附带图片" if image else ""), image
 
 
+def settings(cfg):
+    """Agent model settings: cfg.agent (provider/model/effort/...) over the named provider."""
+    return llm.resolve(cfg, cfg.get("agent") or {})
+
+
 def _completion(cfg, messages, emit, session, tool_choice="auto"):
-    settings = cfg["agent"]
-    url = settings["base_url"].rstrip("/") + "/chat/completions"
-    payload = {"model": settings["model"], "messages": messages, "stream": True,
+    s = settings(cfg)
+    payload = {"model": s["model"], "messages": messages, "stream": True,
                "tools": TOOLS, "tool_choice": tool_choice}
-    token_field = settings.get("token_limit_param") or "max_tokens"
-    if token_field not in ("max_tokens", "max_completion_tokens"):
-        raise ValueError("输出上限字段无效")
-    payload[token_field] = max(256, min(int(settings.get("max_output_tokens") or 3000), 20000))
-    effort = settings.get("reasoning_effort") or ""
+    payload[llm.token_field(s)] = max(256, min(int(s.get("max_output_tokens") or 3000), 20000))
+    effort = s.get("reasoning_effort") or ""
     if effort:
         if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
             raise ValueError("推理强度无效")
         payload["reasoning_effort"] = effort
-    temp = settings.get("temperature")
+    temp = s.get("temperature")
     if temp is not None and temp != "":
         temp = float(temp)
         if not 0 <= temp <= 2:
             raise ValueError("temperature 须在 0–2 之间")
         payload["temperature"] = temp
-    extra = settings.get("extra_body") or {}
+    extra = s.get("extra_body") or {}
     if not isinstance(extra, dict):
         raise ValueError("额外请求参数必须是 JSON 对象")
     reserved = {"model", "messages", "tools", "tool_choice", "stream"}
     if reserved.intersection(extra):
         raise ValueError("额外请求参数不能覆盖 model/messages/tools/tool_choice/stream")
     payload.update(extra)
-    req = urllib.request.Request(url, json.dumps(payload, ensure_ascii=False).encode(), {
-        "Content-Type": "application/json", "Accept": "text/event-stream",
-        "Authorization": "Bearer " + settings["api_key"]})
     try:
-        response = urllib.request.urlopen(req, timeout=120)
+        response = llm.request(s, payload, stream=True)
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"模型 API HTTP {e.code}: {e.read(500).decode('utf-8', 'replace')}") from e
     content = []
@@ -326,9 +324,9 @@ def _completion(cfg, messages, emit, session, tool_choice="auto"):
 
 
 def run(question, cfg, session, emit, resolve):
-    settings = cfg.get("agent", {})
-    if not all(settings.get(k) for k in ("base_url", "api_key", "model")):
-        raise ValueError("请先在设置中填写 Agent 的 Base URL、API Key 和模型")
+    msg = llm.check(settings(cfg))
+    if msg:
+        raise ValueError(msg)
     roots = "\n".join("- " + r for r in cfg["roots"])
     with session.lock:
         recent_files = session.files[-50:]
@@ -338,7 +336,11 @@ def run(question, cfg, session, emit, resolve):
                      "\n".join(f"{r['id']} {r['path']}" for r in previous)) if previous else ""
     system = ("你是 filedex 文件搜索 Agent。用户要你在本机索引中找文件并回答。\n"
               "已索引目录：\n" + roots + "\n"
-              "SQLite 表：files(id,path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,error,indexed_at,seen)；"
+              "SQLite 表：files(id,path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,error,indexed_at,seen,origin)；"
+              "标签：tags(id,name,parent_id) 的 name 是 / 分隔的层级路径（如 人物/永雏塔菲，第一段是维度）；"
+              "file_tags(file_id,tag_id,source)。查某标签及其子标签：EXISTS(SELECT 1 FROM file_tags ft JOIN tags t ON t.id=ft.tag_id "
+              "WHERE ft.file_id=f.id AND (t.name='人物/永雏塔菲' OR t.name LIKE '人物/永雏塔菲/%'))。"
+              "先 SELECT name FROM tags 了解有哪些标签；按人物/主题/来源等找文件时优先用标签，再结合文件名和内容。"
               "fts 是 FTS5 trigram 表，rowid=files.id，字段 name,path,body。"
               "每个文件的文件名和路径在 files.name/files.path，也在 fts.name/fts.path；"
               "提取的索引内容在 fts.body。找文件时必须同时考虑文件名、路径和内容，不能只查 body。"
