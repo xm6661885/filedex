@@ -15,7 +15,8 @@ def filters(a):
                     after=parse_time(a.after), before=parse_time(a.before),
                     field="fast" if a.fast else a.field, plugin=a.plugin, status=a.status,
                     include_dirs=a.dirs, dirs_only=a.dirs_only, regex=a.regex, has_content=hc,
-                    tags=a.tag, not_tags=a.not_tag, tagged=tg)
+                    tags=a.tag, not_tags=a.not_tag, tagged=tg, category=a.category, trashed=a.trashed,
+                    storage_root=config.load()["storage"]["root"])
     except ValueError as e:
         raise SystemExit(str(e))
 
@@ -134,11 +135,6 @@ def cmd_show(a, cfg):
 def cmd_index(a, cfg):
     if a.concurrency:
         cfg["concurrency"] = a.concurrency
-    if a.root:
-        cfg["roots"] = [os.path.abspath(os.path.expanduser(r)) for r in a.root]
-        if not a.yes_partial:
-            raise SystemExit("--root replaces configured roots and files outside it will be "
-                             "REMOVED from the index; add --yes-partial to confirm")
     fd = acquire_lock(cfg, wait=a.wait)
     if fd is None:
         raise SystemExit("another indexer is running (the daemon?). Use --wait, or "
@@ -148,8 +144,11 @@ def cmd_index(a, cfg):
         ix.trace = lambda m: print(m, flush=True)
     signal.signal(signal.SIGINT, lambda *_: ix.stop.set())
     signal.signal(signal.SIGTERM, lambda *_: ix.stop.set())
-    s = ix.run(scan=not a.extract_only, extract=not a.scan_only, limit=a.limit,
-               retry_errors=a.retry_errors)
+    try:
+        s = ix.run(scan=not (a.extract_only or a.no_scan), extract=not a.scan_only, limit=a.limit,
+               retry_errors=a.retry_errors, order="new" if a.newest_first else "old")
+    finally:
+        os.close(fd)
     print(json.dumps(s, ensure_ascii=False))
 
 
@@ -170,7 +169,7 @@ def cmd_status(a, cfg):
             st[k] = datetime.datetime.fromtimestamp(float(st[k])).isoformat(timespec="seconds")
     st["db_size"] = human(os.path.getsize(cfg["db_path"]))
     st["total_size"] = human(st["total_size"])
-    st["roots"] = cfg["roots"]
+    st["storage"] = cfg["storage"]["root"]
     print(json.dumps(st, ensure_ascii=False, indent=1))
 
 
@@ -232,6 +231,8 @@ def main(argv=None):
         s.add_argument("--dirs-only", action="store_true", help="directories only")
         s.add_argument("-t", "--tag", action="append", help="has tag (or a sub-tag), repeatable (AND)")
         s.add_argument("-T", "--not-tag", action="append", help="does not have tag, repeatable")
+        s.add_argument("--category", action="append")
+        s.add_argument("--trashed", action="store_true")
         s.add_argument("--tagged", choices=["yes", "no"], help="only files with/without any tag")
 
     s = sub.add_parser("search", aliases=["s"], help="search the index")
@@ -268,13 +269,13 @@ def main(argv=None):
     s.add_argument("-C", "--context", type=int, default=0, help="context lines with --grep")
     s.set_defaults(fn=cmd_show)
 
-    s = sub.add_parser("index", help="scan roots and extract content (incremental, resumable)")
+    s = sub.add_parser("index", help="scan storage and extract content (incremental, resumable)")
     s.add_argument("-j", "--concurrency", type=int)
     s.add_argument("--scan-only", action="store_true"); s.add_argument("--extract-only", action="store_true")
     s.add_argument("--retry-errors", action="store_true")
     s.add_argument("--limit", type=int, help="max files to extract this run")
-    s.add_argument("--root", action="append", help="override roots for this run")
-    s.add_argument("--yes-partial", action="store_true")
+    s.add_argument("--no-scan", action="store_true")
+    s.add_argument("--newest-first", action="store_true")
     s.add_argument("--wait", action="store_true", help="wait for a running indexer instead of failing")
     s.add_argument("--trace", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_index)
@@ -285,11 +286,12 @@ def main(argv=None):
     sub.add_parser("plugins", help="list plugins and extension routing").set_defaults(fn=cmd_plugins)
     s = sub.add_parser("config", help="config helpers"); s.add_argument("action", choices=["path", "show"])
     s.set_defaults(fn=cmd_config)
-    sub.add_parser("serve", help="run web UI + periodic indexer (systemd)").set_defaults(fn=cmd_serve)
+    sub.add_parser("serve", help="run web UI + Inbox/extraction scheduler (systemd)").set_defaults(fn=cmd_serve)
 
-    from . import cli_tags, cli_library
+    from . import cli_tags, cli_library, cli_storage
     cli_tags.register(sub, add_filters)
     cli_library.register(sub)
+    cli_storage.register(sub)
 
     a = ap.parse_args(argv)
     cfg = config.ensure()

@@ -86,7 +86,7 @@ filedex show FILE --start 4000        # 内容分页（默认显示 4000 字符�
 - `filedex status`：文件数、上次扫描、是否正在运行。`filedex errors`：提取失败列表。`filedex plugins`：插件及后缀路由。
 - 手动更新：`filedex index`（若服务正在跑会提示；加 `--wait` 等待）。服务一般已定时更新，不必手动。
 - 手动编辑过的记录状态为 `manual`，扫描/提取不会覆盖（Web UI 的“立即索引”可恢复自动提取）。
-- 文件库：`filedex library status`；新文件放进 `~/Storage/Inbox/` 后 `filedex library plan --inbox` 预览、`apply --inbox` 按类型归位（子文件夹名变成 `合集/…` 标签）。导入其他目录：`filedex library plan PATH -t 来源/xx`（默认复制）。每次 apply 都有日志，`filedex library journals` / `undo` 可撤销。**移动/删除用户文件前先 plan 给用户确认。**
+- 文件库命令：`filedex storage info|categories|inbox|check`；`storage organize ID... [-c 分类|--split]` 显式整理收件箱（split 把收件箱内相对目录变为手动标签）；`storage rename ID NAME`、`trash ID...`、`restore ID...`；`storage rebalance [--apply]` 预览/执行扩展名归类。迁移导入保留 `filedex library plan|apply --spec FILE`、`journals`、`undo JOURNAL`。**移动/删除用户文件前先 plan 给用户确认。**
 - 文件在库内移动/改名后，下次扫描会识别并保留标签和 AI 描述。
 - 模型服务统一在 `llm.providers`（`filedex llm ls` / `llm test`）。HTTP API 文档：`docs/API.md`（App 用 `filedex token create 名称` 生成 Bearer token）。
 - Web UI：https://filedex.xm728070.dpdns.org （密码在配置文件里，不要在聊天中输出 api_key）。

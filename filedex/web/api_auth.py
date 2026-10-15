@@ -8,12 +8,11 @@ from .server import API_VERSION, COOKIE, NOT_JSON, SESSION_TTL, HttpError, S, ro
 @route("GET", "/api/info", auth=False)
 def info(req):
     """Unauthenticated capability probe for app clients."""
-    lib = S.cfg["library"]
     return {"name": "filedex", "version": __version__, "api": API_VERSION,
             "auth": ["cookie", "bearer"], "authed": req.authed(),
-            "features": ["search", "tags", "rules", "suggestions", "library", "upload", "range", "thumbs",
+            "features": ["search", "tags", "rules", "suggestions", "storage", "upload", "range", "thumbs",
                          "signed_links", "agent", "views"],
-            "library": bool(lib.get("root"))}
+            "storage": True}
 
 
 @route("GET", "/api/me", auth=False)

@@ -6,21 +6,15 @@ from .cli import acquire_lock, human, out_json
 
 
 def _specs(a, cfg):
-    if a.rebalance:
-        return None
     specs = []
     if a.spec:
         data = json.load(open(a.spec, encoding="utf-8"))
         specs += data["sources"] if isinstance(data, dict) else data
-    if a.inbox:
-        specs.append(library.inbox_spec(cfg))
-    if a.auto:
-        specs += library.auto_specs(cfg)
     for p in a.path or []:
         specs.append({"path": p, "mode": "move" if a.move else "copy", "tags": a.tag or [],
                       "unmapped": ["合集/{dir}"] if a.folder_tags else []})
     if not specs:
-        raise SystemExit("nothing to do: give --spec FILE, --inbox, --auto, --rebalance or PATH")
+        raise SystemExit("nothing to do: give --spec FILE or PATH")
     return specs
 
 
@@ -41,29 +35,12 @@ def _print_plan(p, show):
 
 def cmd_library(a, cfg):
     act = a.lib_cmd
-    if act == "status":
-        st = library.status(cfg)
-        if a.json or not st.get("enabled"):
-            return out_json(st)
-        print(f"root {st['root']}  inbox {st['inbox']}  auto_organize={st['auto_organize']}")
-        if st.get("warning"):
-            print("WARNING:", st["warning"])
-        for c in st["categories"]:
-            print(f"  {c['name']:12} {c['files']:>7} files {human(c['size']):>8}{'' if c['exists'] else '  (missing)'}")
-        for j in st["journals"][:5]:
-            print(f"  journal {j['name']} ({j['ops']} ops{', undone' if j['undone'] else ''})")
-        return
-    if act == "init":
-        library.ensure_dirs(cfg)
-        print("created", ", ".join(c["name"] for c in library.categories(cfg)), "+", library.inbox(cfg))
-        library.check_roots(cfg)
-        return
     if act == "journals":
         for j in library.journals(cfg):
             print(f"{j['name']}  {j['ops']} ops{'  (undone)' if j['undone'] else ''}")
         return
     if act in ("plan", "apply"):
-        p = library.rebalance(cfg) if a.rebalance else library.plan(cfg, _specs(a, cfg), settle_minutes=a.settle)
+        p = library.plan(cfg, _specs(a, cfg), settle_minutes=a.settle)
         if a.json:
             return out_json(p)
         if act == "plan" or not p["ops"]:
@@ -124,16 +101,11 @@ def cmd_llm(a, cfg):
 def register(sub):
     p = sub.add_parser("library", aliases=["lib"], help="flat-by-type library: import/organize/undo")
     ls = p.add_subparsers(dest="lib_cmd", required=True)
-    s = ls.add_parser("status"); s.add_argument("--json", action="store_true")
-    ls.add_parser("init", help="create category folders + Inbox")
     ls.add_parser("journals", help="list apply journals (for undo)")
     for name in ("plan", "apply"):
         s = ls.add_parser(name, help="dry run (plan) or execute (apply)")
         s.add_argument("path", nargs="*", help="ad-hoc source paths (copy unless --move)")
         s.add_argument("--spec", help="JSON file: list of source specs (see docs/LIBRARY.md)")
-        s.add_argument("--inbox", action="store_true", help="file the Inbox")
-        s.add_argument("--auto", action="store_true", help="Inbox + library.sources")
-        s.add_argument("--rebalance", action="store_true", help="refile category folders after categories changed")
         s.add_argument("--move", action="store_true", help="ad-hoc paths: move instead of copy")
         s.add_argument("-t", "--tag", action="append", help="ad-hoc paths: tag every file")
         s.add_argument("--folder-tags", action="store_true", help="ad-hoc paths: tag 合集/<subfolder>")

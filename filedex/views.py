@@ -13,7 +13,7 @@ def _safe(cfg, vdir):
     """Refuse to (re)generate anywhere that could hold real files."""
     vdir = os.path.realpath(vdir)
     bad = {os.path.realpath(os.path.expanduser("~")), "/"}
-    for r in cfg["roots"] + ([cfg["library"]["root"]] if cfg["library"].get("root") else []):
+    for r in [cfg["storage"]["root"]]:
         rr = os.path.realpath(r)
         bad.add(rr)
         if rr.startswith(vdir + "/"):
@@ -49,7 +49,7 @@ def export(cfg, con=None):
             os.makedirs(os.path.join(tmp, *[_seg(p) for p in name.split("/")]), exist_ok=True)
         used = {}
         rows = con.execute("SELECT DISTINCT t.name, f.id, f.path, f.name FROM file_tags ft JOIN tags t ON t.id=ft.tag_id "
-                           "JOIN files f ON f.id=ft.file_id WHERE f.is_dir=0 ORDER BY t.name, f.name")
+                           "JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND f.is_dir=0 ORDER BY t.name, f.name")
         for tag, fid, path, fname in rows:
             d = os.path.join(tmp, *[_seg(p) for p in tag.split("/")])
             ln = _seg(fname)

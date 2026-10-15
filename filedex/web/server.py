@@ -13,10 +13,11 @@ STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 COOKIE = "filedex_session"
 SESSION_TTL = 30 * 86400
-API_VERSION = 2
+API_VERSION = 3
 NOT_JSON = object()
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
-                "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/app.css": ("app.css", "text/css; charset=utf-8")}
+                "/app.css": ("app.css", "text/css; charset=utf-8"),
+                **{f"/{n}.js": (f"{n}.js", "text/javascript; charset=utf-8") for n in ("app", "files", "agent", "manage", "settings")}}
 ROUTES = {}  # (method, path) -> (fn, auth)
 
 
@@ -49,6 +50,8 @@ class State:
         self.seq = 0
         self.fails = {}  # ip -> [count, first_ts] login throttling
         self.retry = False
+        self.extract_paused = False
+        self.sync_requested = False
 
     def say(self, m):
         print(m, flush=True)
@@ -67,6 +70,8 @@ class State:
         return (p is not None and p.poll() is None) or bool(self.job and self.job["thread"].is_alive())
 
     def busy(self):
+        if self.sync_requested:
+            return "sync"
         if self.proc is not None and self.proc.poll() is None:
             return "index"
         if self.job and self.job["thread"].is_alive():
@@ -108,9 +113,12 @@ class State:
         return {"kind": j["kind"], "running": j["thread"].is_alive(), "started": j["started"], "ended": j["ended"],
                 "result": j["result"], "error": j["error"]}
 
-    def run_index(self, retry_errors=False):
+    def run_index(self, retry_errors=False, scan=False):
         """Run `filedex index` in a child process (own session) so stop can kill it instantly."""
         cmd = [sys.executable, "-m", "filedex.cli", "index", "--trace"] + (["--retry-errors"] if retry_errors else [])
+        cmd += ["--limit", str(max(1, int(self.cfg["storage"]["extract_batch"])))]
+        if not scan:
+            cmd += ["--no-scan", "--newest-first"]
         self.say("— 开始索引 —")
         self.stopping = False
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -120,6 +128,7 @@ class State:
             line = line.rstrip("\n")
             self.say(line); last = line
         rc = self.proc.wait()
+        self.proc.stdout.close()
         self.proc = None
         if self.stopping:
             con = db.connect(self.cfg["db_path"])
@@ -136,6 +145,8 @@ class State:
             self.say("— 失败 — " + self.last_error)
 
     def stop(self):
+        self.extract_paused = True
+        self.sync_requested = False
         p = self.proc
         if p and p.poll() is None:
             self.stopping = True
@@ -146,39 +157,62 @@ class State:
         if self.job and self.job["thread"].is_alive():
             self.job["stop"].set()
 
-    def scheduler(self):
-        time.sleep(5)
-        while True:
-            cfg = self.reload()
-            interval = float(cfg.get("scan_interval_minutes") or 0)
-            retry, self.retry = self.retry, False
-            con = db.connect(cfg["db_path"])
-            last = float(db.get_meta(con, "last_scan_end", "0") or 0)
-            con.close()
-            due = interval > 0 and time.time() - last >= interval * 60
-            if (due or self.wake.is_set()) and not self.busy():
-                self.wake.clear()
-                if due and cfg["library"].get("root") and cfg["library"].get("auto_organize"):
-                    self._organize()
-                self.run_index(retry_errors=retry)
-            self.wake.wait(60)
-
-    def _organize(self):
-        from .. import library
+    def request_sync(self):
         from ..util import acquire_lock
-        fd = acquire_lock(self.cfg)
-        if fd is None:
-            return
-        try:
-            p = library.plan(self.cfg, library.auto_specs(self.cfg))
-            if p["ops"]:
-                self.say(f"— 自动整理：{len(p['ops'])} 项 —")
-                r = library.apply(self.cfg, p["ops"], log=self.say)
-                self.say(f"— 自动整理完成 — {r['done']} 项，错误 {r['errors']}")
-        except Exception as e:
-            self.say(f"— 自动整理失败 — {type(e).__name__}: {e}")
-        finally:
+        with self.lock:
+            if self.running or self.sync_requested:
+                raise HttpError(409, "已有任务在运行")
+            fd = acquire_lock(self.cfg)
+            if fd is None:
+                raise HttpError(409, "已有任务在运行")
             os.close(fd)
+            self.sync_requested = True
+            self.wake.set()
+
+    def scheduler(self):
+        from .. import storage
+        last_poll = last_purge = 0
+        while True:
+            self.wake.clear()
+            cfg = self.reload()
+            try:
+                if self.busy() in (None, "sync"):
+                    con = db.connect(cfg["db_path"])
+                    try:
+                        now = time.time()
+                        if now - last_poll >= max(1, float(cfg["storage"]["inbox_poll_seconds"])):
+                            storage.poll_inbox(cfg, con); last_poll = now
+                        if now - last_purge >= 86400:
+                            storage.purge_trash(cfg, con); last_purge = now
+                        pending = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND status='pending' AND is_dir=0").fetchone()[0]
+                        if self.retry:
+                            from ..util import acquire_lock
+                            fd = acquire_lock(cfg)
+                            if fd is None: raise BlockingIOError('已有任务正在运行')
+                            try:
+                                con.execute("UPDATE files SET status='pending' WHERE status='error' AND trashed IS NULL")
+                                con.commit(); self.retry = False
+                                pending = max(pending, 1)
+                            finally:
+                                os.close(fd)
+                    finally:
+                        con.close()
+                    scan, self.sync_requested = self.sync_requested, False
+                    if scan or (cfg["storage"]["auto_extract"] and not self.extract_paused and pending):
+                        self.run_index(scan=scan)
+                        # Continue batches promptly; back off when plugins cannot make progress.
+                        con = db.connect(cfg["db_path"], readonly=True)
+                        try:
+                            remaining = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND status='pending' AND is_dir=0").fetchone()[0]
+                        finally:
+                            con.close()
+                        if remaining and remaining < pending and not self.extract_paused:
+                            continue
+            except BlockingIOError:
+                pass
+            except Exception as e:
+                self.say(f"scheduler: {type(e).__name__}: {e}")
+            self.wake.wait(min(60, max(1, float(cfg["storage"]["inbox_poll_seconds"]))))
 
 
 S = State()
@@ -194,11 +228,13 @@ def resolve(path):
     if not path:
         raise ValueError("path required")
     rp = os.path.realpath(os.path.expanduser(path))
-    for r in S.cfg["roots"]:
-        r = os.path.realpath(r)
-        if rp == r or rp.startswith(r.rstrip("/") + "/"):
-            return rp
-    raise PermissionError("不在已配置的索引目录内")
+    from ..storage import root
+    r = root(S.cfg)
+    if rp == r or rp.startswith(r + "/"):
+        if any(x.startswith(".fdx-") for x in os.path.relpath(rp, r).split("/")):
+            raise PermissionError("内部目录不可访问")
+        return rp
+    raise PermissionError("不在存储目录内")
 
 
 def ro():
@@ -311,6 +347,8 @@ class Req(http.server.BaseHTTPRequestHandler):
             res = fn(self)
         except HttpError as e:
             return self.send(e.code, {"error": str(e)})
+        except (FileExistsError, BlockingIOError) as e:
+            return self.send(409, {"error": str(e)})
         except (PermissionError,) as e:
             return self.send(403, {"error": str(e)})
         except (KeyError, FileNotFoundError) as e:
@@ -346,9 +384,15 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def serve(cfg):
-    from . import api_auth, api_files, api_tags, api_library, api_admin, api_agent  # noqa: F401 (register routes)
+    from . import api_auth, api_files, api_tags, api_storage, api_admin, api_agent  # noqa: F401 (register routes)
     S.cfg = cfg
     db.init(cfg["db_path"])
+    from .. import storage
+    con = db.connect(cfg["db_path"])
+    try:
+        storage.ensure_dirs(cfg, con)
+    finally:
+        con.close()
     host, port = cfg["web"]["host"], int(cfg["web"]["port"])
     Server.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
     httpd = Server((host, port), Req)

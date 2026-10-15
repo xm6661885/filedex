@@ -26,6 +26,14 @@ def drop_rows(con, ids):
         con.execute(f"DELETE FROM {t} WHERE {c} IN ({q})")
 
 
+def drop_tree(con, path):
+    """Remove indexed descendants in bounded batches; never touch their files."""
+    while True:
+        ids = [r[0] for r in con.execute("SELECT id FROM files WHERE path=? OR (path>=? AND path<?) LIMIT 200", (path, path + '/', path + '0'))]
+        if not ids: break
+        drop_rows(con, ids)
+
+
 class Indexer:
     def __init__(self, cfg, log=None):
         self.cfg = cfg
@@ -61,6 +69,12 @@ class Indexer:
     def _walk(self, root):
         follow = self.cfg.get("follow_symlinks", False)
         stack = [root]
+        storage_root = os.path.realpath(os.path.expanduser(self.cfg["storage"]["root"]))
+        actual = os.path.realpath(root)
+        if actual != storage_root and not actual.startswith(storage_root + "/"):
+            return
+        if any(p.startswith(".fdx-") for p in os.path.relpath(actual, storage_root).split("/")):
+            return
         seen_dirs = set()
         while stack and not self.stop.is_set():
             d = stack.pop()
@@ -71,6 +85,10 @@ class Indexer:
             with it:
                 for e in it:
                     p = e.path
+                    if follow:
+                        rp = os.path.realpath(p)
+                        if not rp.startswith(storage_root + "/") or any(x.startswith(".fdx-") for x in os.path.relpath(rp, storage_root).split("/")):
+                            continue
                     if self._excluded(p, e.name):
                         continue
                     try:
@@ -92,6 +110,8 @@ class Indexer:
 
     # ---------- phase 1
     def scan(self, con):
+        if not os.path.isdir(os.path.expanduser(self.cfg["storage"]["root"])):
+            raise FileNotFoundError("存储目录不存在，扫描已取消")
         gen = int(db.get_meta(con, "generation", "0")) + 1
         db.set_meta(con, "scan_state", "scanning")
         db.set_meta(con, "last_scan_start", time.time())
@@ -99,7 +119,8 @@ class Indexer:
         bs = self.cfg.get("batch_size", 200)
         n = changed = 0
         batch = []
-        new_ids = []  # files inserted by this scan (move-detection candidates)
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS scan_new(id INTEGER PRIMARY KEY)")
+        con.execute("DELETE FROM scan_new")
 
         def flush():
             nonlocal changed
@@ -126,14 +147,14 @@ class Indexer:
                     con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,'')", (fid, name, p))
                     changed += 1
                     if not is_dir:
-                        new_ids.append(fid)
+                        con.execute("INSERT OR IGNORE INTO scan_new VALUES(?)", (fid,))
                 elif stt in ("pending", "skip"):
                     # content stale/irrelevant: clear body now, extract later
                     con.execute("UPDATE fts SET body='' WHERE rowid=? AND body!=''", (fid,))
             con.commit()
             batch.clear()
 
-        for root in self.cfg["roots"]:
+        for root in [os.path.abspath(os.path.expanduser(self.cfg["storage"]["root"]))]:
             if not os.path.isdir(root):
                 self.log(f"skip missing root {root}")
                 continue
@@ -152,53 +173,44 @@ class Indexer:
         if self.stop.is_set():
             db.set_meta(con, "scan_state", "interrupted"); con.commit()
             return {"scanned": n, "interrupted": True}
-        moved = self._match_moves(con, gen, new_ids)
+        moved = self._match_moves(con, gen)
         # delete vanished rows (only when the scan completed)
-        gone = [r[0] for r in con.execute("SELECT id FROM files WHERE seen!=?", (gen,))]
-        for i in range(0, len(gone), 500):
-            drop_rows(con, gone[i:i + 500])
+        removed = 0
+        while True:
+            gone = [r[0] for r in con.execute("SELECT id FROM files WHERE trashed IS NULL AND seen!=? LIMIT 500", (gen,))]
+            if not gone: break
+            drop_rows(con, gone); removed += len(gone)
             con.commit()
-        if gone:
+        if removed:
             tags.prune(con)
         db.set_meta(con, "generation", gen)
         con.commit()
-        return {"scanned": n, "new": changed - moved, "moved": moved, "removed": len(gone) - moved}
+        return {"scanned": n, "new": changed - moved, "moved": moved, "removed": removed}
 
     # ---------- move detection
-    def _match_moves(self, con, gen, new_ids):
-        """Pair vanished rows with rows new in this scan; carry content/tags over."""
-        if not new_ids:
-            return 0
-        cols = "id, path, name, size, mtime, ext, plugin, status, origin, indexed_at"
-        gone = con.execute(f"SELECT {cols} FROM files WHERE seen!=? AND is_dir=0 AND size>0", (gen,)).fetchall()
-        if not gone:
-            return 0
-        new = []
-        for i in range(0, len(new_ids), 500):
-            new += con.execute(f"SELECT {cols} FROM files WHERE id IN ({db._ids(new_ids[i:i + 500])}) "
-                               "AND is_dir=0 AND size>0").fetchall()
-        k1 = lambda r: (r["name"], r["size"], int(r["mtime"]))       # moved, same name
-        k2 = lambda r: (r["size"], int(r["mtime"]), r["ext"])        # renamed (must be unique)
-        pool = {}
-        for g in gone:
-            pool.setdefault(k1(g), []).append(g)
-        pairs, rest = [], []
-        for nw in new:
-            lst = pool.get(k1(nw))
-            (pairs.append((lst.pop(), nw)) if lst else rest.append(nw))
-        left = [g for lst in pool.values() for g in lst]
-        if rest and left:
-            gk, nk = {}, {}
-            for g in left: gk.setdefault(k2(g), []).append(g)
-            for nw in rest: nk.setdefault(k2(nw), []).append(nw)
-            pairs += [(gk[k][0], v[0]) for k, v in nk.items() if len(v) == 1 and len(gk.get(k, [])) == 1]
-        for old, nw in pairs:
-            self._carry(con, old, nw, move=True)
+    def _match_moves(self, con, gen):
+        """Match unique metadata keys in SQLite; keep the original file id."""
+        moved = 0
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS scan_pairs(old_id INTEGER PRIMARY KEY,new_id INTEGER UNIQUE)")
+        con.execute("DELETE FROM scan_pairs")
+        for columns in (("name", "size", "mtime"), ("size", "mtime", "ext")):
+            keys = ",".join(columns)
+            equal = " AND ".join(f"o.{c}=n.{c}" for c in columns)
+            con.execute(f"INSERT OR IGNORE INTO scan_pairs SELECT o.id,n.id FROM "
+                        f"(SELECT min(id) id,{keys} FROM files WHERE trashed IS NULL AND seen!=? AND is_dir=0 AND size>0 "
+                        f"AND id NOT IN (SELECT old_id FROM scan_pairs) GROUP BY {keys} HAVING count(*)=1) o JOIN "
+                        f"(SELECT min(f.id) id,{','.join('f.'+c for c in columns)} FROM files f JOIN scan_new s ON s.id=f.id "
+                        f"WHERE f.id NOT IN (SELECT new_id FROM scan_pairs) GROUP BY {','.join('f.'+c for c in columns)} HAVING count(*)=1) n ON {equal}", (gen,))
+        for pair in con.execute("SELECT old_id,new_id FROM scan_pairs"):
+            old = con.execute("SELECT path FROM files WHERE id=?", (pair[0],)).fetchone()
+            nw = con.execute("SELECT * FROM files WHERE id=?", (pair[1],)).fetchone()
+            drop_rows(con, [pair[1]])
+            self.relocate(con, old[0], nw['path'])
+            con.execute("UPDATE files SET seen=?,size=?,mtime=?,ctime=?,plugin=? WHERE id=?",
+                        (gen,nw['size'],nw['mtime'],nw['ctime'],nw['plugin'],pair[0]))
+            moved += 1
         con.commit()
-        if pairs and self.trace:
-            for old, nw in pairs[:50]:
-                self.trace(f"[move] {old['path']} -> {nw['path']}")
-        return len(pairs)
+        return moved
 
     def _carry(self, con, old, new, move):
         """Give `new` the content (if still valid) and tags of `old`. move=True takes them
@@ -252,7 +264,7 @@ class Indexer:
         name = os.path.basename(path)
         fid = con.execute(
             "INSERT INTO files(path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,seen,origin)"
-            " VALUES(?,?,?,'',0,?,?,1,NULL,'skip',?,?) ON CONFLICT(path) DO UPDATE SET seen=excluded.seen,"
+            " VALUES(?,?,?,'',0,?,?,1,NULL,'skip',?,?) ON CONFLICT(path) DO UPDATE SET seen=excluded.seen, mtime=excluded.mtime, ctime=excluded.ctime,"
             " origin=coalesce(files.origin, excluded.origin) RETURNING id",
             (path, os.path.dirname(path), name, st.st_mtime, st.st_ctime, db.live_generation(con), origin)).fetchone()[0]
         if not con.execute("SELECT 1 FROM fts WHERE rowid=?", (fid,)).fetchone():
@@ -264,14 +276,19 @@ class Indexer:
         (content, tags, origin). Returns number of rows updated."""
         gen = db.live_generation(con)
         n = 0
-        like = db._esc(old.rstrip("/"))[1:-1] + "/%"
-        for r in con.execute("SELECT id, path FROM files WHERE path=? OR path LIKE ? ESCAPE '\\'", (old, like)).fetchall():
-            p = new + r["path"][len(old):]
-            drop_rows(con, [x[0] for x in con.execute("SELECT id FROM files WHERE path=? AND id!=?", (p, r["id"]))])
-            con.execute("UPDATE files SET path=?, dir=?, name=?, seen=? WHERE id=?",
-                        (p, os.path.dirname(p), os.path.basename(p), gen, r["id"]))
-            con.execute("UPDATE fts SET path=?, name=? WHERE rowid=?", (p, os.path.basename(p), r["id"]))
-            n += 1
+        last_id = 0
+        while True:
+            rows = con.execute("SELECT id,path FROM files WHERE id>? AND (path=? OR (path>=? AND path<?)) ORDER BY id LIMIT 200", (last_id, old, old + "/", old + "0")).fetchall()
+            if not rows: break
+            last_id = rows[-1]['id']
+            for r in rows:
+                p = new + r["path"][len(old):]
+                if con.execute("SELECT 1 FROM files WHERE path=? AND id!=?", (p, r["id"])).fetchone():
+                    raise FileExistsError("目标路径已有索引记录")
+                con.execute("UPDATE files SET path=?, dir=?, name=?, ext=CASE WHEN is_dir=0 THEN ? ELSE '' END, seen=? WHERE id=?",
+                            (p, os.path.dirname(p), os.path.basename(p), self._ext(p), gen, r["id"]))
+                con.execute("UPDATE fts SET path=?, name=? WHERE rowid=?", (p, os.path.basename(p), r["id"]))
+                n += 1
         return n
 
     # ---------- phase 2
@@ -292,7 +309,9 @@ class Indexer:
                 self.trace(f"[{pname}] {path} ERROR {err}")
             return fid, "error", "", err
 
-    def extract(self, con, limit=None, retry_errors=False):
+    def extract(self, con, limit=None, retry_errors=False, order="old"):
+        if order not in ("old", "new"):
+            raise ValueError("order must be old or new")
         db.set_meta(con, "scan_state", "extracting"); con.commit()
         statuses = ("pending", "error") if retry_errors else ("pending",)
         # check plugins once; unusable ones are skipped without marking rows
@@ -311,7 +330,8 @@ class Indexer:
         bs = self.cfg.get("batch_size", 200)
         done = errors = 0
         t0 = time.time()
-        last_id = 0
+        storage_root = os.path.realpath(os.path.expanduser(self.cfg["storage"]["root"]))
+        last_id = 9223372036854775807 if order == "new" else 0
         results = []
         last_commit = [time.time()]
 
@@ -333,14 +353,14 @@ class Indexer:
                 while not exhausted and len(inflight) < workers * 4:
                     q = ",".join("?" * len(statuses))
                     rows = con.execute(
-                        f"SELECT id, path, plugin FROM files WHERE status IN ({q}) AND id>? "
-                        "AND plugin IS NOT NULL ORDER BY id LIMIT ?",
-                        (*statuses, last_id, workers * 8)).fetchall()
+                        f"SELECT id, path, plugin FROM files WHERE status IN ({q}) AND trashed IS NULL AND id{'<' if order == 'new' else '>'}? "
+                        f"AND path>=? AND path<? AND plugin IS NOT NULL ORDER BY id {'DESC' if order == 'new' else 'ASC'} LIMIT ?",
+                        (*statuses, last_id, storage_root + "/", storage_root + "0", workers * 8)).fetchall()
                     if not rows:
                         exhausted = True; break
                     for r in rows:
                         last_id = r["id"]
-                        if r["plugin"] in bad or r["plugin"] not in self.plugins:
+                        if not self.in_scope(r["path"]) or r["plugin"] in bad or r["plugin"] not in self.plugins:
                             continue
                         inflight.add(ex.submit(self._do, r["id"], r["path"], r["plugin"]))
                         if limit and done + len(inflight) >= limit:
@@ -369,8 +389,8 @@ class Indexer:
     # ---------- single file (web "index now")
     def in_scope(self, path):
         """True if path is inside a configured root and not excluded."""
-        path = os.path.abspath(path)
-        for root in self.cfg["roots"]:
+        path = os.path.realpath(path)
+        for root in [os.path.abspath(os.path.expanduser(self.cfg["storage"]["root"]))]:
             r = os.path.abspath(root).rstrip("/") or "/"
             if path == r or path.startswith(r.rstrip("/") + "/"):
                 rel = path[len(r):].strip("/")
@@ -473,14 +493,14 @@ class Indexer:
         finally:
             con.close()
 
-    def run(self, scan=True, extract=True, limit=None, retry_errors=False):
+    def run(self, scan=True, extract=True, limit=None, retry_errors=False, order="old"):
         con = db.connect(self.cfg["db_path"])
         summary = {}
         try:
             if scan:
                 summary.update(self.scan(con))
             if extract and not self.stop.is_set():
-                summary.update(self.extract(con, limit=limit, retry_errors=retry_errors))
+                summary.update(self.extract(con, limit=limit, retry_errors=retry_errors, order=order))
             if not self.stop.is_set():
                 summary.update(self.after_index(con))
             summary["seconds"] = round(time.time() - float(db.get_meta(con, "last_scan_start", time.time())), 1)

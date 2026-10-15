@@ -10,7 +10,7 @@ Base URL: `https://filedex.xm728070.dpdns.org` (nginx → `[::1]:8768`).
 
 | method | how | can do |
 |---|---|---|
-| Bearer token | `Authorization: Bearer fdx_…` | everything except settings, tokens, `library/apply`, `library/undo`, `clear` |
+| Bearer token | `Authorization: Bearer fdx_…` | everything except session-only settings, category/rebalance/fix/reextract and empty-trash operations |
 | Browser session | `POST /api/login {"password"}` → `filedex_session` cookie (HttpOnly, SameSite=Strict, 30 days) | everything |
 | Signed link | `?id=&exp=&sig=` from `GET /api/link` | one file / its thumbnail, until `exp` |
 
@@ -22,9 +22,9 @@ Cookie-authenticated `POST`s are rejected when the `Origin` header is another si
 `GET /api/info` (no auth) is a capability probe:
 
 ```json
-{"name": "filedex", "version": "0.1.0", "api": 2, "authed": false,
- "auth": ["cookie", "bearer"], "features": ["search", "tags", "rules", "suggestions", "library",
- "upload", "range", "thumbs", "signed_links", "agent", "views"], "library": true}
+{"name": "filedex", "version": "0.1.0", "api": 3, "authed": false,
+ "auth": ["cookie", "bearer"], "features": ["search", "tags", "rules", "suggestions", "storage",
+ "upload", "range", "thumbs", "signed_links", "agent", "views"], "storage": true}
 ```
 
 Clients should check `api` (bumped on breaking changes) and `features`.
@@ -33,7 +33,7 @@ Clients should check `api` (bumped on breaking changes) and `features`.
 
 * Requests: JSON bodies (`Content-Type: application/json`), query strings for `GET`.
 * Errors: non-2xx with `{"error": "message"}` — 400 invalid input, 401 not logged in,
-  403 forbidden (outside roots, cross-origin, token not allowed), 404 not found,
+  403 forbidden (outside storage.root, cross-origin, token not allowed), 404 not found,
   409 another job is running, 413 too large, 415 unsupported type, 429 rate limited,
   507 disk full.
 * Times are Unix seconds (float). Sizes are bytes.
@@ -43,7 +43,7 @@ Clients should check `api` (bumped on breaking changes) and `features`.
 {"id": 123, "path": "/home/xm666/Storage/Pictures/IMG_0049.JPG", "name": "IMG_0049.JPG",
  "ext": ".jpg", "size": 2345678, "mtime": 1790000000.0, "ctime": 1790000000.0, "is_dir": 0,
  "plugin": "image_llm", "status": "done", "origin": "/mnt/extdisk/Storage/Pictures/iCloud/IMG_0049.JPG",
- "score": 0, "snip": "…[匹配]…",
+ "category": "Pictures", "score": 0, "snip": "…[匹配]…",
  "tags": [{"tag": "来源/iCloud相册", "sources": ["import"]}]}
 ```
 
@@ -62,6 +62,8 @@ Shared by `/api/search`, `/api/facets`, `/api/tags/tree`, rule `filters`, bulk t
 | `ext` | `jpg,png` (repeatable); empty value = files without extension |
 | `not_ext` | exclude extensions |
 | `under` | path prefix (repeatable, OR) |
+| `category` | category name, including Inbox (repeatable, OR; below storage.root/category) |
+| `trashed` | `1` selects trashed rows; default excludes them |
 | `exclude` | path substring to exclude (repeatable) |
 | `tag` | has this tag **or a sub-tag** (repeatable, AND) |
 | `not_tag` | has neither this tag nor a sub-tag (repeatable) |
@@ -86,7 +88,7 @@ total; 0 = don't count), `tags=0` (omit tags for speed).
 → `[{"key", "count", "size"}]`.
 
 ### `GET /api/show?id=` (or `?path=`)
-File row + `body` (indexed text), `body_chars`, `exists`, `category` (library folder),
+File row + `trashed` (NULL or Unix seconds), `body` (indexed text), `body_chars`, `exists`, `category` (library folder),
 `tags` (with `rules: [{id, name}]` that maintain them), `suggestions` (pending AI tags).
 
 ### `GET /api/file?id=` (or `?path=`) `[&inline=1]`
@@ -102,22 +104,20 @@ Signed, auth-free URLs (default TTL 6 h, max 7 d), for consumers that can't add 
 JPEG thumbnail of an image (incl. HEIC) or video frame (ffmpeg); `size` snaps to
 160/320/640/1024. Cached on disk; `Cache-Control: private, max-age=86400`. 415 for other types.
 
-### `GET /api/roots`
-`{"roots": [{"path", "exists"}], "library": [category…]}`.
-
 ### `GET /api/ls?path=&sort=name|mtime|size&offset=&limit=`
-Real directory listing (confined to roots): `{"path", "parent", "entries": [{name, path,
-is_dir, size, mtime, id, status, plugin, tags}], "total", "offset"}`.
+Real directory listing confined to storage.root: `{"path","parent","entries":[{"name",
+"path","is_dir","size","mtime","id","status","plugin","tags"}],"total","offset"}`.
+The root lists only category folders and Inbox. `.fdx-*` and symlinks are hidden.
+`parent` is null at the root; default path is the root. Unindexed entries have null id
+and empty tags. Used for browsing dirs-category collections.
 
-### `POST /api/upload?name=IMG_1.HEIC[&tag=…][&organize=1]`
-Raw request body (no multipart), `Content-Length` required, limit `library.upload_max_mb`.
-Lands in the library Inbox and is indexed; `organize=1` files it by type immediately.
-→ `{"ok", "id", "path", "organized"}`.
+### `POST /api/upload?name=a.jpg[&dir=rel/folder][&tag=x&tag=y]`
+Raw bytes, Content-Length required; upload limit `storage.upload_max_mb`, disk reserve
+`storage.reserve_mb`. Always lands in Inbox, retaining validated relative directory
+segments and registering created directories. Collisions suffix ` (2)`. No `organize`
+parameter or automatic organization. Wakes extraction.
 
-```sh
-curl -H "Authorization: Bearer $T" --data-binary @IMG_1.HEIC \
-  "$BASE/api/v1/upload?name=IMG_1.HEIC&organize=1&tag=$(python3 -c 'import urllib.parse;print(urllib.parse.quote("来源/iPhone"))')"
-```
+→ `{"ok":true,"id":5,"path":"/home/x/Storage/Inbox/rel/folder/a.jpg"}`.
 
 ### `POST /api/edit {"path", "body"}` · `POST /api/index_file {"path"}`
 Replace the indexed text (status `manual`, never overwritten) / re-extract one file now.
@@ -193,28 +193,144 @@ folder path, `{parent}` = containing folder, `{name}` `{stem}` `{ext}`, `{year}`
 The model sees the path, metadata, current tags, indexed text, and the most used existing
 tags (to reuse the vocabulary). Model/provider: `suggest` section in settings.
 
-## Library
+## Managed storage (API v3)
 
-| endpoint | auth | |
-|---|---|---|
-| `GET /api/library` | any | root, inbox, categories with counts, sources, journals |
-| `POST /api/library/plan` | any | `{}` Inbox · `{"auto": true}` Inbox+sources · `{"specs": [...]}` · `{"rebalance": true}` → `{"summary", "ops", "more"}` |
-| `POST /api/library/apply` | session | same body, runs as a background job |
-| `POST /api/library/undo` | session | `{"journal": "20261015-113400.jsonl"}` |
-| `POST /api/views/export` | any | regenerate the symlink tree (`views.dir`) |
+Every route requires authentication; every POST also checks cookie Origin. **Session**
+means cookie login only (Bearer tokens get 403). Paths returned are absolute. Ids are
+files.id and remain stable across moves/renames/trash/restore. All errors use
+`{"error":"..."}` with 4xx; collisions/busy/nonempty category deletion use 409.
 
-See [LIBRARY.md](LIBRARY.md) for specs.
+### `GET /api/storage`
+
+```json
+{"root":"/home/x/Storage","inbox":{"name":"Inbox","files":3,"bytes":123},
+ "trash":{"files":2,"bytes":10},"free_bytes":123,"total_bytes":456,
+ "categories":[{"name":"Pictures","ext":[".jpg"],"dirs":false,"default":false,
+                "files":2900,"bytes":1,"folders":0}]}
+```
+
+Counts/bytes are database non-directory rows; live counts exclude trash. `folders`
+counts direct child directory rows in dirs categories. Trash counts all trashed files.
+
+### `POST /api/storage/categories` — session
+
+Body `{"categories":[{"name":"Pictures","ext":[".jpg"],"old_name":"Photos"},
+{"name":"Projects","dirs":true},{"name":"Others","default":true}]}` is the full
+ordered list. `old_name` is optional, used only for a rename and not persisted.
+Validation: nonempty names, no slash/leading dot/Inbox name, unique ignoring case;
+lowercase dot-prefixed unique extensions, exactly one default, dirs categories have
+no ext list. Creates missing folders, relocates renamed rows and journals moves,
+refuses to remove categories containing files, saves config and reloads state.
+
+→ `{"ok":true,"misplaced":0}` (full rebalance mismatch count).
+
+### `GET /api/storage/rebalance` · `POST /api/storage/rebalance` — POST session
+
+GET → `{"ops":[{"id":1,"src":"/home/x/Storage/Pictures/a.mp4",
+"dst":"/home/x/Storage/Videos/a.mp4","category":"Videos"}],"count":1}`.
+Listed ops are capped at 2000; count is full. Only direct files in extension categories
+are checked. POST body `{}` starts job kind `rebalance` → `{"ok":true}`.
+
+### `GET /api/inbox?sort=mtime|name|size&offset=0&limit=100`
+
+Direct children, database-backed, default mtime descending. Limit 1–500.
+
+```json
+{"total":2,"items":[
+ {"id":5,"name":"a.jpg","path":"/home/x/Storage/Inbox/a.jpg","is_dir":false,
+  "size":1,"mtime":1.0,"suggested":"Pictures","tags":["x"],"status":"pending"},
+ {"id":9,"name":"MyApp","path":"/home/x/Storage/Inbox/MyApp","is_dir":true,
+  "size":999,"files":42,"mtime":1.0,"suggested":null,"is_project":true,"tags":[]}]}
+```
+
+Folder size/files aggregate descendants; suggested is non-null only if all files map
+to one extension category. Project-marker detection is informational.
+
+### `POST /api/inbox/organize`
+
+Body `{"items":[{"id":5,"category":"Pictures"},{"id":9,"category":"Projects"},
+{"id":10,"category":"split"}],"tags":["optional"]}`. File category may be omitted
+for its suggestion and may explicitly be any category regardless of extension.
+Folders require a dirs category or `split`; an extension category gives HTTP 400. Split flattens files by extension and adds their relative Inbox folder path as
+manual tags (`旅行/2026`), removes only empty directories. All moved files receive
+optional tags. Conflicts suffix names. Successful items continue alongside failures.
+
+→ `{"ok":true,"moved":[{"id":5,"path":"/home/x/Storage/Pictures/a.jpg"}],
+"errors":[{"id":10,"error":"..."}],"journal":"/absolute/library-journal/name.jsonl"}`.
+
+### `POST /api/rename`
+
+Body `{"id":5,"name":"new.jpg"}`. Names are single validated segments. Files in flat
+categories follow their new extension's category; files inside dirs-category folders
+stay in place. Folder renames require a top-level folder in Inbox or a dirs category.
+Collision → 409, no suffix. Moves are journaled.
+
+→ `{"ok":true,"id":5,"path":"/home/x/Storage/Pictures/new.jpg","category":"Pictures"}`.
+
+### `POST /api/trash` · `GET /api/trash?offset=0&limit=100`
+
+POST body `{"ids":[1,2]}` → `{"ok":true,"trashed":2}`. Refuses root/Inbox/category
+folders. Moves each item into `.fdx-trash/<timestamp>-<random>/<name>` and records
+trashed/trash_from on all descendant rows, keeping tags/body/ids.
+
+GET → `{"total":1,"items":[{"id":1,"name":"a.jpg",
+"trash_from":"/home/x/Storage/Pictures/a.jpg","trashed":1790000000.0,
+"size":123,"is_dir":0}]}`. Only top-level trashed items, default newest first,
+limit 1–500. `size` is the indexed row size (directory rows use 0).
+
+### `POST /api/trash/restore`
+
+Body `{"ids":[1,2]}`. Returns top-level items to trash_from with collision suffix;
+uses Inbox if the original category was removed. Clears trash flags on descendants.
+
+→ `{"ok":true,"restored":[{"id":1,"path":"/home/x/Storage/Pictures/a.jpg"}]}`.
+
+### `POST /api/trash/empty` — session
+
+Body `{"ids":[1,2]}` or `{"all":true}`. Permanently deletes files and rows.
+→ `{"ok":true,"deleted":2}`. Daily purge uses the same implementation for trash
+older than storage.trash_days.
+
+### `GET /api/storage/check` · `POST /api/storage/fix` — POST session
+
+GET → `{"problems":[{"path":"/home/x/Storage/stray.txt",
+"kind":"stray_root_file","hint":"移入收件箱后整理"}]}` (up to 500).
+Kinds: `stray_root_file`, `nested_dir`, `wrong_category`, `unknown_top_dir`.
+Wrong-category hint is the suggested category; other hints describe moving to Inbox.
+
+POST body `{"paths":["/home/x/Storage/stray.txt"]}` moves paths in the current check
+report into Inbox, retaining folder contents and journaling every move.
+→ `{"ok":true,"moved":[{"id":5,"path":"/home/x/Storage/Inbox/stray.txt"}],
+"journal":"/absolute/library-journal/name.jsonl"}`.
+
+### Removed routes
+
+`/api/library`, `/api/library/plan`, `/api/library/apply`, `/api/library/undo`,
+`/api/roots`, `/api/clear`, `/api/reindex` return 404 (including `/api/v1` aliases).
+Migration imports remain available through CLI plan/apply/undo/journals only.
+`POST /api/views/export {}` remains available to regenerate views.dir.
 
 ## Jobs, status, admin
 
-* `GET /api/status` — index stats, `tags`, `tagged_files`, `rules`, `pending_suggestions`,
-  `running`, `busy` (`index` · `library` · `suggest` · `undo` · null), `job` (last background
-  job with `result`/`error`), `next_scan`.
-* `GET /api/log?since=seq` — console lines `[[seq, ts, text]]`.
-* `POST /api/reindex {"retry_errors"}` · `POST /api/stop` · `GET /api/errors` · `GET /api/skipped`.
-* Session only: `GET/POST /api/config` (secrets masked as `__unchanged__`), `GET /api/tokens`,
-  `POST /api/tokens/create {"name"}`, `POST /api/tokens/revoke {"id"}`, `POST /api/llm/test
-  {"provider", "model"}`, `POST /api/clear`.
+- `GET /api/status` retains stats, tags/tagged_files/rules/pending_suggestions, running,
+  busy, job, last_error and db_bytes. Removes next_scan/scan_interval_minutes and adds
+  `{"extract_paused":false,"pending":10,"inbox":3,"trash":2}`. Pending counts live
+  non-directory pending rows; Inbox/trash count files, not folders. Busy may be index,
+  sync, rebalance, suggest or null. Job retains result/error/progress metadata.
+- `POST /api/sync {}` → `{"ok":true}` or 409 if busy. Queues full scan plus extraction
+  limited by extract_batch (`filedex.cli index --trace --limit N`).
+- `POST /api/extract {"retry_errors":false}` → `{"ok":true}`. Unpauses extraction and
+  wakes the scheduler; true also retries live error rows.
+- `POST /api/reextract {"scope":"errors"}` or `{"scope":"all"}` — session only.
+  Sets live non-directory selected rows pending, preserving manual status and all
+  tags/ids. Wakes scheduler. → `{"ok":true}`.
+- `POST /api/stop {}` → `{"ok":true}`. Stops the current child batch/in-process job
+  and pauses automatic extraction until /api/extract.
+- `GET /api/log?since=seq` → `{"seq":1,"lines":[[1,1790000000.0,"message"]]}`.
+- `GET /api/errors` and `GET /api/skipped` retain shapes and exclude trash.
+- Session-only config, tokens and LLM-test routes retain their shapes:
+  `GET/POST /api/config`, `GET /api/tokens`, `POST /api/tokens/create {"name":"..."}`,
+  `POST /api/tokens/revoke {"id":"..."}`, `POST /api/llm/test {"provider":"...","model":"..."}`.
 
 ## Agent
 
@@ -222,6 +338,10 @@ See [LIBRARY.md](LIBRARY.md) for specs.
 `reasoning`, `token`, `tool_start`, `tool_result`, `done` (`answer` markdown with
 `[[file:ID]]` cards, `cards`), `cancelled`, `error`. Also `GET /api/agent/session`,
 `GET /api/agent/files`, `POST /api/agent/cancel`, `POST /api/agent/clear`.
+
+Agent SQL excludes trashed rows. FTS tool queries must directly join live files
+(`FROM fts JOIN files f ON f.id=fts.rowid`) and use a single SELECT; unjoined raw FTS
+reads are rejected. Other file SQL still supports aggregates and subqueries.
 
 ## Swift sketch
 

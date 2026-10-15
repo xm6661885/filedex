@@ -11,7 +11,7 @@ queries shorter than 3 chars fall back to LIKE so nothing is silently missed.
 """
 import os, sqlite3, time
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -85,6 +85,10 @@ def _migrate(con):
     cols = {r[1] for r in con.execute("PRAGMA table_info(files)")}
     if "origin" not in cols:
         con.execute("ALTER TABLE files ADD COLUMN origin TEXT")  # import source path
+    for name, typ in (("trashed", "REAL"), ("trash_from", "TEXT")):
+        if name not in cols:
+            con.execute(f"ALTER TABLE files ADD COLUMN {name} {typ}")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_files_trashed ON files(trashed)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_files_origin ON files(origin)")
     set_meta(con, "schema_version", SCHEMA_VERSION)
     con.commit()
@@ -193,12 +197,20 @@ SORTS = {"rank": None, "mtime": "f.mtime DESC", "mtime_asc": "f.mtime",
 def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_size=None,
            max_size=None, after=None, before=None, field="all", plugin=None, status=None,
            include_dirs=False, dirs_only=False, regex=None, has_content=None,
-           tags=None, not_tags=None, tagged=None):
+           tags=None, not_tags=None, tagged=None, trashed=False, category=None, storage_root=None):
     """Shared FROM/WHERE for search(), facets() and tag tree/rules. Returns dict.
     tags: every listed tag must match (a tag matches its descendants too); not_tags: none
     may match; tagged: True = has any tag, False = untagged."""
     groups = parse_query(query)
-    where, args = [], []
+    where, args = ["f.trashed IS NOT NULL" if trashed else "f.trashed IS NULL"], []
+    if category:
+        if storage_root is None:
+            from . import config
+            storage_root = config.load()["storage"]["root"]
+        cats = [category] if isinstance(category, str) else category
+        paths = [os.path.join(storage_root, c) for c in cats if c and not c.startswith(".") and "/" not in c and "\\" not in c]
+        where.append("(" + " OR ".join("f.path LIKE ? ESCAPE '\\'" for _ in paths) + ")" if paths else "0")
+        args.extend(_esc(p)[1:-1] + "/%" for p in paths)
     if tags or not_tags:
         tree = tag_index(con)
         for t in tags or []:
@@ -456,14 +468,14 @@ def _fill_snips(con, rows, terms, snippet_len):
 
 def stats(con):
     r = {}
-    r["files"] = con.execute("SELECT count(*) FROM files WHERE is_dir=0").fetchone()[0]
-    r["dirs"] = con.execute("SELECT count(*) FROM files WHERE is_dir=1").fetchone()[0]
+    r["files"] = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND is_dir=0").fetchone()[0]
+    r["dirs"] = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND is_dir=1").fetchone()[0]
     r["by_status"] = {k: v for k, v in con.execute(
-        "SELECT status, count(*) FROM files WHERE is_dir=0 GROUP BY status")}
+        "SELECT status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY status")}
     r["by_plugin"] = {(k or "-"): v for k, v in con.execute(
-        "SELECT plugin, count(*) FROM files WHERE is_dir=0 GROUP BY plugin ORDER BY 2 DESC")}
+        "SELECT plugin, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY plugin ORDER BY 2 DESC")}
     r["manual"] = r["by_status"].get("manual", 0)
-    r["total_size"] = con.execute("SELECT coalesce(sum(size),0) FROM files WHERE is_dir=0").fetchone()[0]
+    r["total_size"] = con.execute("SELECT coalesce(sum(size),0) FROM files WHERE trashed IS NULL AND is_dir=0").fetchone()[0]
     for k in ("last_scan_start", "last_scan_end", "last_scan_summary", "scan_state"):
         r[k] = get_meta(con, k)
     return r

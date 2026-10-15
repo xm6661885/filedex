@@ -101,7 +101,7 @@ def file_rows(cfg, session, offset=0, limit=30, ids=None):
     con = db.connect(cfg["db_path"], readonly=True)
     try:
         rows = con.execute("SELECT id,path,name,ext,size,mtime,ctime,is_dir,plugin,status "
-                           "FROM files WHERE id IN (%s) AND is_dir=0" % ",".join("?" * len(chosen)), chosen).fetchall()
+                           "FROM files WHERE id IN (%s) AND trashed IS NULL AND is_dir=0" % ",".join("?" * len(chosen)), chosen).fetchall()
     finally:
         con.close()
     by_id = {r["id"]: dict(r) for r in rows}
@@ -126,15 +126,25 @@ def _sql(cfg, session, args):
         raise ValueError("只允许 SELECT、WITH 或 EXPLAIN 查询")
     if len(sql) > 20000:
         raise ValueError("SQL 太长")
+    # A live files view protects arbitrary file queries. FTS must be joined directly
+    # to that view; a raw FTS query would otherwise expose trashed text/aggregates.
+    code = re.sub(r"'(?:''|[^'])*'", "''", sql)
+    code = re.sub(r"--[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    if re.search(r"\bfts(?:_\w+)?\b", code, re.I):
+        joins_live = re.search(r"\bFROM\s+fts\s+(?:INNER\s+)?JOIN\s+files\s+(?:AS\s+)?f\s+ON\s+f\.id\s*=\s*fts\.rowid\b(?=\s*(?:WHERE|GROUP|ORDER|LIMIT|HAVING|$))", code, re.I)
+        joins_live = joins_live or re.search(r"\bFROM\s+files\s+(?:AS\s+)?f\s+(?:INNER\s+)?JOIN\s+fts\s+ON\s+(?:f\.id\s*=\s*fts\.rowid|fts\.rowid\s*=\s*f\.id)\b(?=\s*(?:WHERE|GROUP|ORDER|LIMIT|HAVING|$))", code, re.I)
+        if not joins_live or len(re.findall(r"\bSELECT\b", code, re.I)) != 1 or re.search(r"\b(?:UNION|WITH|LEFT|RIGHT|FULL|CROSS|main|fts_\w+)\b", code, re.I):
+            raise ValueError("FTS 查询必须直接使用 FROM fts JOIN files f ON f.id=fts.rowid，不能包含子查询")
     limit = max(1, min(int(args.get("max_rows", 80)), 200))
     con = db.connect(cfg["db_path"], readonly=True)
+    con.execute("CREATE TEMP VIEW files AS SELECT * FROM main.files WHERE trashed IS NULL")
     deadline = time.monotonic() + 8
     allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
     if hasattr(sqlite3, "SQLITE_RECURSIVE"):
         allowed.add(sqlite3.SQLITE_RECURSIVE)
     # FTS5 internally reads PRAGMA data_version when its virtual table opens.
     con.set_authorizer(lambda action, a, b, c, d: sqlite3.SQLITE_OK
-                       if action in allowed or (action == sqlite3.SQLITE_PRAGMA and a == "data_version")
+                       if (action in allowed and not (action == sqlite3.SQLITE_READ and a == "files" and c == "main" and d != "files")) or (action == sqlite3.SQLITE_PRAGMA and a == "data_version")
                        else sqlite3.SQLITE_DENY)
     con.set_progress_handler(lambda: 1 if session.cancel.is_set() or time.monotonic() > deadline else 0, 1000)
     try:
@@ -149,11 +159,11 @@ def _sql(cfg, session, args):
         for row in raw:
             for i, name in enumerate(names):
                 if name.lower() in ("id", "file_id") and isinstance(row[i], int):
-                    match = con.execute("SELECT id FROM files WHERE id=? AND is_dir=0", (row[i],)).fetchone()
+                    match = con.execute("SELECT id FROM files WHERE id=? AND trashed IS NULL AND is_dir=0", (row[i],)).fetchone()
                     if match:
                         ids.append(match[0])
                 elif name.lower() in ("path", "file_path") and isinstance(row[i], str):
-                    match = con.execute("SELECT id FROM files WHERE path=? AND is_dir=0", (row[i],)).fetchone()
+                    match = con.execute("SELECT id FROM files WHERE path=? AND trashed IS NULL AND is_dir=0", (row[i],)).fetchone()
                     if match:
                         ids.append(match[0])
         session.add(ids)
@@ -202,7 +212,7 @@ def _read(cfg, session, args, resolve):
     con = db.connect(cfg["db_path"], readonly=True)
     try:
         row = con.execute("SELECT f.id,f.path,f.name,f.ext,f.size,fts.body FROM files f "
-                          "LEFT JOIN fts ON fts.rowid=f.id WHERE f.id=? AND f.is_dir=0", (fid,)).fetchone()
+                          "LEFT JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.id=? AND f.is_dir=0", (fid,)).fetchone()
     finally:
         con.close()
     if not row:
@@ -327,7 +337,7 @@ def run(question, cfg, session, emit, resolve):
     msg = llm.check(settings(cfg))
     if msg:
         raise ValueError(msg)
-    roots = "\n".join("- " + r for r in cfg["roots"])
+    roots = "\n".join("- " + r for r in [cfg["storage"]["root"]])
     with session.lock:
         recent_files = session.files[-50:]
         history = session.history[-20:]

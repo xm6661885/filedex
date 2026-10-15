@@ -8,7 +8,6 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DEFAULT = {
     "db_path": os.path.join(HOME, ".local", "share", "filedex", "index.db"),
-    "roots": [HOME],
     "exclude": [  # fnmatch against basename or full path
         ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
         ".npm", ".local/share/Trash", ".local/share/filedex", "*.pyc", "*.sqlite-wal", "*.db-wal", "*.db-shm",
@@ -18,7 +17,6 @@ DEFAULT = {
     "concurrency": 4,             # content-extraction worker threads
     "batch_size": 200,            # rows per sqlite transaction
     "max_content_chars": 5000000,  # per-file cap (chars); 0 = unlimited
-    "scan_interval_minutes": 60,  # 0 disables periodic scans in the daemon
     "plugin_dirs": [os.path.join(REPO, "plugins")],
     # extension -> plugin name; overrides plugin.json claims, resolves conflicts.
     # Use "" or null to disable content indexing for an extension.
@@ -46,11 +44,13 @@ DEFAULT = {
               "temperature": None, "extra_body": {}},
     "suggest": {"provider": "", "model": "", "max_tags": 6, "body_chars": 3000, "max_output_tokens": 400},
     # --- Library: flat-by-type storage; all other structure is tags (see docs/LIBRARY.md).
-    "library": {
-        "root": "",                 # e.g. ~/Storage ; empty = library features off
-        "inbox": "Inbox",           # relative to root; files dropped here get filed by type
-        "auto_organize": False,     # file Inbox (and auto sources) before each scheduled scan
-        "settle_minutes": 10,       # skip files modified more recently (still being written)
+    "storage": {
+        "root": "~/Storage",
+        "inbox": "Inbox",           # uploads wait here until explicitly organized
+        "inbox_poll_seconds": 60,
+        "auto_extract": True,
+        "extract_batch": 50,
+        "trash_days": 30,
         "upload_max_mb": 4096,
         "reserve_mb": 2048,         # keep this much disk free when importing/uploading
         "project_markers": [".git", "package.json", "pyproject.toml", "setup.py", "Cargo.toml",
@@ -73,8 +73,6 @@ DEFAULT = {
             {"name": "Projects", "dirs": True},
             {"name": "Others", "default": True},
         ],
-        # re-runnable import sources (auto-writers etc.), same schema as a migration spec entry
-        "sources": [],
     },
     # materialized tag tree as symlinks for Finder/Samba/openlist browsing; dir excluded from scans
     "views": {"dir": "", "auto": False},
@@ -115,21 +113,58 @@ def load():
     if os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, encoding="utf-8") as f:
             data = json.load(f)
-    cfg = _merge_cfg(data)
-    cfg["roots"] = [os.path.abspath(os.path.expanduser(r)) for r in cfg["roots"]]
+    cfg = _merge_cfg(_translate(data))
     cfg["db_path"] = os.path.expanduser(cfg["db_path"])
     cfg["plugin_dirs"] = [os.path.expanduser(p) for p in cfg["plugin_dirs"]]
-    lib = cfg["library"]
-    lib["root"] = os.path.abspath(os.path.expanduser(lib["root"])) if lib.get("root") else ""
+    lib = cfg["storage"]
+    lib["root"] = os.path.realpath(os.path.expanduser(lib["root"]))
     if cfg["views"].get("dir"):
         cfg["views"]["dir"] = os.path.abspath(os.path.expanduser(cfg["views"]["dir"]))
     return cfg
 
 
-def library_dir(cfg, name):
-    """Absolute path of a library-relative folder (inbox, category); '' if library off."""
-    root = cfg["library"].get("root")
-    return os.path.join(root, name) if root else ""
+def _translate(data):
+    data = copy.deepcopy(data)
+    old = data.pop("library", {})
+    storage = data.setdefault("storage", {})
+    for key in ("root", "categories", "inbox", "upload_max_mb", "reserve_mb", "project_markers"):
+        if key in old and key not in storage and (key != "root" or old[key]):
+            storage[key] = old[key]
+    data.pop("roots", None)
+    data.pop("scan_interval_minutes", None)
+    return data
+
+
+def validate_categories(items, inbox="Inbox"):
+    if not isinstance(items, list):
+        raise ValueError("分类必须是列表")
+    names, extensions, defaults = set(), set(), 0
+    def name_ok(n):
+        return isinstance(n, str) and n.strip() and not n.startswith(".") and not any(c in n for c in "/\\\0") and len(n.encode()) <= 240 and not any(ord(c) < 32 for c in n)
+    if not name_ok(inbox):
+        raise ValueError("收件箱名称无效")
+    for c in items:
+        if not isinstance(c, dict) or not name_ok(c.get("name")):
+            raise ValueError("分类名称无效")
+        n = c["name"].casefold()
+        if n == inbox.casefold() or n in names:
+            raise ValueError("分类名称重复或与收件箱相同")
+        names.add(n)
+        exts = c.get("ext", [])
+        if not isinstance(exts, list) or (c.get("dirs") and "ext" in c):
+            raise ValueError("目录分类不能有扩展名列表")
+        if c.get("dirs") and c.get("default"):
+            raise ValueError("目录分类不能是默认分类")
+        for e in exts:
+            if not isinstance(e, str) or not e.startswith(".") or len(e) < 2 or e != e.lower() or any(x in e for x in "/\\\0"):
+                raise ValueError("扩展名必须以点开头且为小写")
+            if e in extensions:
+                raise ValueError("扩展名重复")
+            extensions.add(e)
+        defaults += bool(c.get("default"))
+    if defaults != 1:
+        raise ValueError("必须恰好有一个默认分类")
+    return items
 
 
 def redact(cfg, mask="__unchanged__"):
@@ -152,7 +187,10 @@ def redact(cfg, mask="__unchanged__"):
 def unredact(new):
     """Restore masked secrets in a config posted back by the UI from the on-disk config."""
     from . import plugins
-    raw = json.load(open(CONFIG_PATH, encoding="utf-8")) if os.path.exists(CONFIG_PATH) else {}
+    raw = {}
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
     old = _merge_cfg(raw)
     oldp = old.get("llm", {}).get("providers", {})
     for name, p in new.get("llm", {}).get("providers", {}).items():
@@ -172,6 +210,11 @@ def unredact(new):
 
 
 def save(cfg):
+    cfg = copy.deepcopy(cfg)
+    for key in ("roots", "library", "scan_interval_minutes"):
+        cfg.pop(key, None)
+    cfg = _merge_cfg(cfg)
+    validate_categories(cfg["storage"]["categories"], cfg["storage"]["inbox"])
     with _lock:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         tmp = CONFIG_PATH + ".tmp"
@@ -189,7 +232,8 @@ def ensure():
         save(cfg)
     cfg = load()
     if not cfg["web"].get("secret"):
-        raw = json.load(open(CONFIG_PATH, encoding="utf-8"))
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
         raw.setdefault("web", {})["secret"] = os.urandom(24).hex()
         save(raw)
         cfg = load()

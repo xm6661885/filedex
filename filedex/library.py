@@ -1,4 +1,4 @@
-"""Library: flat-by-type storage under cfg.library.root. Folders only answer "what kind
+"""Library: flat-by-type storage under cfg.storage.root. Folders only answer "what kind
 of file is this" (Pictures, Videos, Documents...); everything else is tags.
 
   plan(cfg, specs)  -> ops     pure: what would be copied/moved where, with which tags
@@ -21,13 +21,13 @@ Sources ("specs") describe where files come from and which tags the old location
    "exclude": ["README.md"],                    # globs on name or relative path
    "settle_minutes": 0}
 
-Categories (cfg.library.categories) are an ordered, configurable list; adding one is a
-config change, and `filedex library rebalance` refiles existing files into it.
+Categories (cfg.storage.categories) are an ordered, configurable list; adding one is a
+config change, and `filedex storage rebalance --apply` refiles existing files into it.
 """
 import fnmatch, hashlib, json, os, shutil, time
 
 from . import db, tags, util
-from .indexer import Indexer, drop_rows
+from .indexer import Indexer, drop_rows, drop_tree
 
 JUNK = {".DS_Store", "Thumbs.db", "desktop.ini", "._.DS_Store"}
 PARTIAL = ("*.part", "*.crdownload", "*.download", "*.partial", "*.tmp", ".fdx-*", "~$*")
@@ -35,7 +35,7 @@ PARTIAL = ("*.part", "*.crdownload", "*.download", "*.partial", "*.tmp", ".fdx-*
 
 # ---------------------------------------------------------------- categories
 def categories(cfg):
-    return cfg["library"]["categories"]
+    return cfg["storage"]["categories"]
 
 
 def category_for(cfg, name):
@@ -54,14 +54,14 @@ def projects_category(cfg):
 
 
 def root(cfg):
-    r = cfg["library"].get("root")
+    r = cfg["storage"].get("root")
     if not r:
-        raise ValueError("未配置 library.root")
+        raise ValueError("未配置 storage.root")
     return r
 
 
 def inbox(cfg):
-    return os.path.join(root(cfg), cfg["library"].get("inbox") or "Inbox")
+    return os.path.join(root(cfg), cfg["storage"].get("inbox") or "Inbox")
 
 
 def is_project(cfg, d):
@@ -69,17 +69,7 @@ def is_project(cfg, d):
         names = set(os.listdir(d))
     except OSError:
         return False
-    return any(m in names for m in cfg["library"].get("project_markers", []))
-
-
-def check_roots(cfg):
-    """The library must be indexed, or imported rows would be dropped by the next scan."""
-    r = os.path.realpath(root(cfg))
-    for x in cfg["roots"]:
-        x = os.path.realpath(x)
-        if r == x or r.startswith(x + "/"):
-            return
-    raise ValueError(f"library.root {r} 不在索引目录 roots 中；请先把它加入 roots")
+    return any(m in names for m in cfg["storage"].get("project_markers", []))
 
 
 # ---------------------------------------------------------------- spec matching
@@ -227,7 +217,7 @@ def plan(cfg, specs, settle_minutes=None, limit=None):
             if mode not in ("copy", "move"):
                 raise ValueError(f"mode 只能是 copy/move: {spec['path']}")
             settle = spec.get("settle_minutes", settle_minutes if settle_minutes is not None
-                              else cfg["library"].get("settle_minutes", 10))
+                              else 0)
             cutoff = time.time() - float(settle) * 60 if settle else float("inf")
             if not os.path.exists(src_root):
                 raise FileNotFoundError(src_root)
@@ -450,12 +440,11 @@ def _apply_one(ix, con, o, dup_dir):
 def apply(cfg, ops, log=None, stop=None):
     """Execute ops (caller holds the indexer lock). Journal: one JSON line per done op."""
     log = log or (lambda m: None)
-    check_roots(cfg)
     ensure_dirs(cfg)
     _clean_tmp(cfg)
     need = sum(o["size"] for o in ops if o["op"] != "dedupe" and o["mode"] == "copy")
     free = shutil.disk_usage(root(cfg)).free
-    reserve = int(cfg["library"].get("reserve_mb", 2048)) * 1024 * 1024
+    reserve = int(cfg["storage"].get("reserve_mb", 2048)) * 1024 * 1024
     if need and need > free - reserve:
         raise RuntimeError(f"空间不足：需要 {util.human(need)}，可用 {util.human(free)}（保留 {util.human(reserve)}）")
     os.makedirs(journal_dir(cfg), exist_ok=True)
@@ -519,20 +508,40 @@ def journals(cfg):
     return out
 
 
+def _reverse_records(path):
+    """Read JSONL backwards without retaining a whole migration journal in RAM."""
+    with open(path, 'rb') as f:
+        pos = f.seek(0, os.SEEK_END)
+        tail = b''
+        while pos:
+            n = min(pos, 65536); pos -= n
+            f.seek(pos)
+            parts = (f.read(n) + tail).split(b'\n')
+            tail = parts[0]
+            for line in reversed(parts[1:]):
+                if line.strip(): yield json.loads(line)
+        if tail.strip(): yield json.loads(tail)
+
+
 def undo(cfg, journal, log=None):
     """Reverse an apply (newest op first). Copies are removed only if unchanged since the
     import; moves are moved back if the original location is free. Caller holds the lock."""
     log = log or (lambda m: None)
     path = journal if os.path.isabs(journal) else os.path.join(journal_dir(cfg), journal)
-    recs = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
     ix = Indexer(cfg, log=log)
     con = db.connect(cfg["db_path"])
     st = {"reverted": 0, "kept": 0, "errors": []}
     try:
-        for r in reversed(recs):
+        for r in _reverse_records(path):
             src, dst = r["src"], r["dst"]
             try:
-                if r["op"] == "dedupe":
+                if r.get("upload"):
+                    from . import storage
+                    fid = con.execute("SELECT id FROM files WHERE path=?", (dst,)).fetchone()
+                    if not fid: raise RuntimeError("上传文件未索引")
+                    storage.trash(cfg, con, [fid[0]], locked=True)
+                    st["reverted"] += 1
+                elif r["op"] == "dedupe":
                     if r.get("parked") and os.path.exists(r["parked"]) and not os.path.exists(src):
                         os.makedirs(os.path.dirname(src), exist_ok=True)
                         _move(r["parked"], src); st["reverted"] += 1
@@ -545,8 +554,8 @@ def undo(cfg, journal, log=None):
                         if _tree_stats(dst) != (r["files"], r["size"]):
                             raise RuntimeError("目录导入后有改动，未删除")
                         shutil.rmtree(dst)
-                        ids = [x[0] for x in con.execute("SELECT id FROM files WHERE path=? OR path LIKE ? ESCAPE '\\'",
-                                                         (dst, db._esc(dst)[1:-1] + "/%"))]
+                        drop_tree(con, dst)
+                        ids = []
                     else:
                         s2 = os.stat(dst)
                         if s2.st_size != r["size"] or abs(s2.st_mtime - r["mtime"]) > 1:
@@ -559,11 +568,14 @@ def undo(cfg, journal, log=None):
                         raise RuntimeError("原位置已有文件")
                     os.makedirs(os.path.dirname(src), exist_ok=True)
                     _move(dst, src)
-                    if ix.in_scope(src):
+                    if ix.in_scope(src) or "trash_state" in r:
                         ix.relocate(con, dst, src)
+                        state = r.get("trash_state")
+                        if state is not None:
+                            con.execute("UPDATE files SET trashed=?,trash_from=CASE WHEN ? IS NULL THEN NULL ELSE ? || substr(path,?) END WHERE path=? OR (path>=? AND path<?)",
+                                        (state["trashed"],state["trash_from"],state["trash_from"],len(src)+1,src,src+"/",src+"0"))
                     else:
-                        drop_rows(con, [x[0] for x in con.execute(
-                            "SELECT id FROM files WHERE path=? OR path LIKE ? ESCAPE '\\'", (dst, db._esc(dst)[1:-1] + "/%"))])
+                        drop_tree(con, dst)
                     st["reverted"] += 1
                 con.commit()
                 log(f"[undo] {dst} -> {src if r['mode'] == 'move' else '(removed)'}")
@@ -576,67 +588,3 @@ def undo(cfg, journal, log=None):
         con.close()
     os.rename(path, path + ".undone")
     return st
-
-
-# ---------------------------------------------------------------- inbox / rebalance / status
-def inbox_spec(cfg):
-    """Inbox: moved out by type. Subfolders become 合集/<folder path> tags unless
-    library.inbox_map says otherwise (same 'map' syntax as specs)."""
-    lib = cfg["library"]
-    return {"path": inbox(cfg), "mode": "move", "map": lib.get("inbox_map") or {},
-            "unmapped": ["合集/{dir}"], "exclude": [DUP_DIR], "detect_projects": True,
-            "settle_minutes": lib.get("settle_minutes", 10)}
-
-
-def auto_specs(cfg):
-    """Inbox + library.sources (re-runnable imports, e.g. folders written by other programs)."""
-    specs = [inbox_spec(cfg)] if os.path.isdir(inbox(cfg)) else []
-    return specs + [s for s in cfg["library"].get("sources", []) if s.get("enabled", True)]
-
-
-def rebalance(cfg):
-    """Ops that move top-level files of each category folder into the category their
-    extension now maps to (after categories changed). Subfolders are left alone."""
-    lib = root(cfg)
-    names, hashes, ops = _Names(), {}, []
-    for c in categories(cfg):
-        if c.get("dirs"):
-            continue
-        d = os.path.join(lib, c["name"])
-        for e in sorted(os.scandir(d), key=lambda e: e.name) if os.path.isdir(d) else []:
-            if not e.is_file(follow_symlinks=False) or e.name.startswith(".fdx-"):
-                continue
-            want = category_for(cfg, e.name)
-            if want == c["name"]:
-                continue
-            nd = os.path.join(lib, want)
-            fname, dup = _dest(names, nd, e.name, e.path, e.stat().st_size, c["name"], hashes, {})
-            if dup:
-                continue
-            dst = os.path.join(nd, fname); names.claim(dst, e.stat().st_size)
-            ops.append({"op": "move", "src": e.path, "dst": dst, "category": want, "tags": [],
-                        "size": e.stat().st_size, "mode": "move", "note": "renamed" if fname != e.name else None})
-    return {"ops": ops, "skipped": {}, "truncated": False}
-
-
-def status(cfg):
-    lib = cfg["library"]
-    if not lib.get("root"):
-        return {"enabled": False}
-    out = {"enabled": True, "root": lib["root"], "inbox": inbox(cfg), "auto_organize": lib.get("auto_organize"),
-           "categories": [], "sources": lib.get("sources", []), "journals": journals(cfg)[:20]}
-    try:
-        check_roots(cfg); out["indexed"] = True
-    except ValueError as e:
-        out["indexed"] = False; out["warning"] = str(e)
-    con = db.connect(cfg["db_path"], readonly=True)
-    try:
-        for c in categories(cfg) + [{"name": lib.get("inbox") or "Inbox", "inbox": True}]:
-            d = os.path.join(lib["root"], c["name"])
-            r = con.execute("SELECT count(*), coalesce(sum(size),0) FROM files WHERE is_dir=0 AND (path LIKE ? ESCAPE '\\')",
-                            (db._esc(d)[1:-1] + "/%",)).fetchone()
-            out["categories"].append({**{k: c.get(k) for k in ("name", "ext", "dirs", "default", "inbox")},
-                                      "path": d, "exists": os.path.isdir(d), "files": r[0], "size": r[1]})
-    finally:
-        con.close()
-    return out

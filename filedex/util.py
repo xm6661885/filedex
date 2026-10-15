@@ -93,7 +93,7 @@ def search_filters(src):
         f["ext"] = exts
     if split_csv(src.get("not_ext")):
         f["not_ext"] = split_csv(src.get("not_ext"))
-    for k in ("under", "exclude", "tag", "not_tag", "plugin", "status"):
+    for k in ("under", "exclude", "tag", "not_tag", "plugin", "status", "category"):
         if many(k):
             f[{"tag": "tags", "not_tag": "not_tags"}.get(k, k)] = many(k)
     if one("min_size") is not None: f["min_size"] = parse_size(one("min_size"))
@@ -107,4 +107,5 @@ def search_filters(src):
     if flag("has_content") is not None: f["has_content"] = flag("has_content")
     if flag("dirs"): f["include_dirs"] = True
     if flag("dirs_only"): f["dirs_only"] = True
+    if flag("trashed"): f["trashed"] = True
     return f

@@ -2,7 +2,7 @@
 links, manual edits, single-file reindex, uploads."""
 import email.utils, hashlib, hmac, io, mimetypes, os, secrets, shutil, subprocess, threading, time, urllib.parse
 
-from .. import db, library, tags, util
+from .. import db, storage, tags, util
 from ..indexer import Indexer
 from .server import NOT_JSON, HttpError, S, resolve, ro, route, rw
 
@@ -51,6 +51,9 @@ def search(req):
                         with_tags=req.q("tags", "1") != "0", **flt)
     finally:
         con.close()
+    rows = res[0] if isinstance(res, tuple) else res
+    for row in rows:
+        row["category"] = storage.category_of_path(S.cfg, row["path"])
     if isinstance(res, tuple):
         return {"rows": res[0], "total": res[1]}
     return {"rows": res}
@@ -76,6 +79,7 @@ def show(req):
         r = _row(con, req.q("id"), req.q("path"))
         if not r:
             raise KeyError("未索引")
+        storage.confined(S.cfg, r["path"], internal=r["trashed"] is not None)
         d = dict(r); d["body"] = d["body"] or ""
         d["body_chars"] = len(d["body"])
         d["exists"] = os.path.exists(d["path"])
@@ -89,29 +93,20 @@ def show(req):
 
 
 def _category_of(path):
-    root = S.cfg["library"].get("root")
-    if root and path.startswith(root + "/"):
-        return path[len(root) + 1:].split("/", 1)[0]
-    return None
-
-
-# ---------------------------------------------------------------- file manager
-@route("GET", "/api/roots")
-def roots(req):
-    out = [{"path": r, "exists": os.path.isdir(r)} for r in S.cfg["roots"]]
-    root = S.cfg["library"].get("root")
-    return {"roots": out, "library": library.status(S.cfg)["categories"] if root else []}
+    return storage.category_of_path(S.cfg, path)
 
 
 @route("GET", "/api/ls")
 def ls(req):
-    d = resolve(req.q("path"))
+    d = resolve(req.q("path", storage.root(S.cfg)))
     if not os.path.isdir(d):
         raise ValueError("不是目录")
     ents = []
     with os.scandir(d) as it:
         for e in it:
-            if e.name.startswith(".fdx-"):
+            if e.name.startswith(".fdx-") or e.is_symlink():
+                continue
+            if d == storage.root(S.cfg) and (not e.is_dir(follow_symlinks=False) or e.name not in [c["name"] for c in storage.categories(S.cfg)] + [S.cfg["storage"]["inbox"]]):
                 continue
             try:
                 st = e.stat(follow_symlinks=False); isd = e.is_dir()
@@ -143,7 +138,7 @@ def ls(req):
         i = idx.get(e["path"])
         e.update({"id": i["id"], "status": i["status"], "plugin": i["plugin"], "tags": ft.get(i["id"], [])}
                  if i else {"id": None, "tags": []})
-    parent = None if d in [os.path.realpath(r) for r in S.cfg["roots"]] else os.path.dirname(d)
+    parent = None if d == storage.root(S.cfg) else os.path.dirname(d)
     return {"path": d, "parent": parent, "entries": page, "total": len(ents), "offset": off}
 
 
@@ -329,64 +324,42 @@ def index_file(req):
 
 @route("POST", "/api/upload")
 def upload(req):
-    """Raw body upload into the Inbox: POST /api/upload?name=a.jpg[&tag=x&tag=y][&organize=1]
-    Content-Length required. organize=1 files it by type right away (else on the next
-    auto-organize / `filedex library apply --inbox`)."""
     cfg = S.cfg
-    inbox = library.inbox(cfg)
-    library.check_roots(cfg)
-    name = os.path.basename(str(req.q("name") or "").replace("\\", "/")).strip()
-    if not name or name.startswith(".") or "\0" in name or len(name.encode()) > 240:
-        raise ValueError("name 无效")
+    name = storage.valid_name(req.q("name"))
+    rel = req.q("dir", "")
+    parts = rel.split("/") if rel else []
+    for part in parts:
+        storage.valid_name(part)
+    directory = os.path.join(storage.inbox(cfg), *parts)
+    storage.confined(cfg, directory)
     n = int(req.headers.get("Content-Length") or -1)
-    if n < 0:
-        raise HttpError(411, "Content-Length required")
-    if n > int(cfg["library"].get("upload_max_mb", 4096)) * 1024 * 1024:
+    if n < 0: raise HttpError(411, "Content-Length required")
+    if n > int(cfg["storage"]["upload_max_mb"]) * 1024 * 1024:
         raise HttpError(413, "文件超过 upload_max_mb")
-    if n > shutil.disk_usage(library.root(cfg)).free - int(cfg["library"].get("reserve_mb", 2048)) * 1024 * 1024:
+    disk_path = storage.root(cfg)
+    while not os.path.exists(disk_path): disk_path = os.path.dirname(disk_path)
+    if n > shutil.disk_usage(disk_path).free - int(cfg["storage"]["reserve_mb"]) * 1024 * 1024:
         raise HttpError(507, "磁盘空间不足")
     tag_names = [db.norm_tag(t) for t in req.query.get("tag", []) if t.strip()]
-    os.makedirs(inbox, exist_ok=True)
-    tmp = os.path.join(inbox, f".fdx-up-{secrets.token_hex(6)}")
+    fd = util.acquire_lock(cfg)
+    if fd is None: raise HttpError(409, "已有任务正在运行")
+    tmp = None
     try:
-        with open(tmp, "wb") as f:
+        os.makedirs(storage.inbox(cfg), exist_ok=True)
+        tmp = os.path.join(storage.inbox(cfg), ".fdx-up-" + secrets.token_hex(8))
+        with open(tmp, "xb") as f:
             left = n
-            while left > 0:
+            while left:
                 chunk = req.rfile.read(min(256 * 1024, left))
-                if not chunk:
-                    raise HttpError(400, "upload truncated")
+                if not chunk: raise HttpError(400, "upload truncated")
                 f.write(chunk); left -= len(chunk)
-        stem, ext = os.path.splitext(name)
-        dst, i = os.path.join(inbox, name), 2
-        while os.path.exists(dst):
-            dst = os.path.join(inbox, f"{stem} ({i}){ext}"); i += 1
-        os.rename(tmp, dst)
+        con = rw()
+        try:
+            out = storage.place(cfg, con, tmp, name, directory, tag_names, locked=True)
+        finally:
+            con.close()
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    con = rw()
-    try:
-        fid = Indexer(cfg, log=lambda m: None).register(con, dst)
-        if tag_names:
-            tags.add(con, [fid], tag_names, "manual")
-        con.commit()
-    finally:
-        con.close()
-    S.say(f"[upload] {dst} ({util.human(n)})")
-    out = {"ok": True, "id": fid, "path": dst}
-    if req.q("organize") in ("1", "true"):
-        fd = util.acquire_lock(cfg)
-        if fd is not None:
-            try:
-                spec = {**library.inbox_spec(cfg), "path": dst, "settle_minutes": 0}
-                p = library.plan(cfg, [spec])
-                if p["ops"]:
-                    library.apply(cfg, p["ops"], log=S.say)
-                    out["path"] = p["ops"][0]["dst"]
-            finally:
-                os.close(fd)
-            out["organized"] = True
-        else:
-            out["organized"] = False
-    S.wake.set()  # extract it on the next scheduler tick
+        if tmp and os.path.exists(tmp): os.unlink(tmp)
+        os.close(fd)
+    S.wake.set()
     return out

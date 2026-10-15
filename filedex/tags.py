@@ -16,7 +16,7 @@ from . import db, llm, util
 
 NON_RULE_SOURCES = ("manual", "import", "llm")
 RULE_FILTER_KEYS = ("ext", "not_ext", "under", "exclude", "tag", "not_tag", "plugin", "status",
-                    "min_size", "max_size", "after", "before", "regex", "field", "tagged", "has_content")
+                    "min_size", "max_size", "after", "before", "regex", "field", "tagged", "has_content", "category")
 _PH = re.compile(r"\{(\w+)\}")
 
 
@@ -46,7 +46,7 @@ def _existing_files(con, fids):
     fids = [int(f) for f in fids]
     out = set()
     for i in range(0, len(fids), 500):
-        out |= {r[0] for r in con.execute(f"SELECT id FROM files WHERE id IN ({db._ids(fids[i:i + 500])})")}
+        out |= {r[0] for r in con.execute(f"SELECT id FROM files WHERE trashed IS NULL AND id IN ({db._ids(fids[i:i + 500])})")}
     return [f for f in fids if f in out]
 
 
@@ -160,7 +160,7 @@ def _crumbs(name):
 def listing(con, prefix="", limit=200):
     """Flat list for autocomplete: [{name, count, pinned}] (count = direct links)."""
     like = db._esc(prefix)[1:] if prefix else "%"
-    rows = con.execute("SELECT t.name, t.pinned, (SELECT count(DISTINCT file_id) FROM file_tags ft WHERE ft.tag_id=t.id) n "
+    rows = con.execute("SELECT t.name, t.pinned, (SELECT count(DISTINCT file_id) FROM file_tags ft JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND ft.tag_id=t.id) n "
                        "FROM tags t WHERE t.name LIKE ? ESCAPE '\\' OR t.name LIKE ? ESCAPE '\\' "
                        "ORDER BY n DESC, t.name LIMIT ?", (like, "%/" + like, int(limit))).fetchall()
     return [{"name": r[0], "pinned": bool(r[1]), "count": r[2]} for r in rows]
@@ -317,7 +317,7 @@ def _clean_rule(con, data):
     query = str(data.get("query") or "").strip()
     flt = util.search_filters(filters)  # validates sizes/times
     narrowing = ("ext", "under", "tag", "not_tag", "plugin", "regex", "min_size", "max_size", "after", "before",
-                 "status", "exclude", "tagged", "has_content", "not_ext")
+                 "status", "exclude", "tagged", "has_content", "not_ext", "category")
     if not query and not any(k in filters for k in narrowing):
         raise ValueError("规则需要搜索词或至少一个筛选条件（否则会匹配所有文件）")
     if any(ph.isdigit() or ph == "dir" for t in tg for ph in _PH.findall(t)) and not filters.get("under"):
@@ -422,7 +422,7 @@ def run_rules(con, ids=None):
     live = {f"rule:{r['id']}" for r in rules if r["enabled"]}
     for (s,) in con.execute("SELECT DISTINCT source FROM file_tags WHERE source LIKE 'rule:%'").fetchall():
         if s not in live:  # deleted/disabled rule: its tags go away
-            con.execute("DELETE FROM file_tags WHERE source=?", (s,))
+            con.execute("DELETE FROM file_tags WHERE source=? AND file_id IN (SELECT id FROM files WHERE trashed IS NULL)", (s,))
     con.commit()
     out, cache = [], {}
     for r in rules:
@@ -433,7 +433,7 @@ def run_rules(con, ids=None):
             rows, want = _rule_targets(con, r, cache)
             want = {(row["id"], tid) for row, tid in want}
             src = f"rule:{r['id']}"
-            have = {tuple(x) for x in con.execute("SELECT file_id, tag_id FROM file_tags WHERE source=?", (src,))}
+            have = {tuple(x) for x in con.execute("SELECT file_id, tag_id FROM file_tags JOIN files f ON f.id=file_id WHERE f.trashed IS NULL AND source=?", (src,))}
             now = time.time()
             con.executemany("INSERT OR IGNORE INTO file_tags(file_id,tag_id,source,created) VALUES(?,?,?,?)",
                             [(f, t, src, now) for f, t in want - have])
@@ -471,7 +471,7 @@ SUGGEST_PROMPT = """你在为个人文件库打标签。标签是用 / 分隔的
 
 
 def _vocab(con, n=150):
-    rows = con.execute("SELECT t.name, count(DISTINCT ft.file_id) c FROM tags t LEFT JOIN file_tags ft ON ft.tag_id=t.id "
+    rows = con.execute("SELECT t.name, count(DISTINCT ft.file_id) c FROM tags t LEFT JOIN file_tags ft ON ft.tag_id=t.id AND ft.file_id IN (SELECT id FROM files WHERE trashed IS NULL) "
                        "GROUP BY t.id ORDER BY c DESC, t.name LIMIT ?", (n,)).fetchall()
     return ", ".join(r[0] for r in rows) or "（暂无）"
 
@@ -518,7 +518,7 @@ def suggest(cfg, fids, log=None, cancel=None):
             if cancel is not None and cancel.is_set():
                 break
             r = con.execute("SELECT f.id, f.path, f.size, f.mtime, f.origin, fts.body FROM files f "
-                            "LEFT JOIN fts ON fts.rowid=f.id WHERE f.id=? AND f.is_dir=0", (int(fid),)).fetchone()
+                            "LEFT JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.id=? AND f.is_dir=0", (int(fid),)).fetchone()
             if not r:
                 continue
             have = [t["tag"] for t in db.file_tags(con, [r["id"]]).get(r["id"], [])]
@@ -550,8 +550,8 @@ def suggest(cfg, fids, log=None, cancel=None):
 
 def pending(con, limit=50, offset=0):
     """Files with pending suggestions: {total, files:[{id, path, name, tags:[{tag, exists}]}]}."""
-    total = con.execute("SELECT count(DISTINCT file_id) FROM tag_suggestions WHERE state='pending'").fetchone()[0]
-    fids = [r[0] for r in con.execute("SELECT DISTINCT file_id FROM tag_suggestions WHERE state='pending' "
+    total = con.execute("SELECT count(DISTINCT file_id) FROM tag_suggestions JOIN files f ON f.id=file_id WHERE f.trashed IS NULL AND state='pending'").fetchone()[0]
+    fids = [r[0] for r in con.execute("SELECT DISTINCT file_id FROM tag_suggestions JOIN files f ON f.id=file_id WHERE f.trashed IS NULL AND state='pending' "
                                       "ORDER BY file_id DESC LIMIT ? OFFSET ?", (int(limit), int(offset)))]
     idx = db.tag_index(con)
     files = []
@@ -568,7 +568,7 @@ def pending(con, limit=50, offset=0):
 def resolve_suggestions(con, accept, file_id=None, tags=None):
     """Accept (tag with source=llm) or reject pending suggestions. file_id=None + tags =
     apply to that tag on every file. Returns number resolved."""
-    where, args = ["state='pending'"], []
+    where, args = ["state='pending'", "file_id IN (SELECT id FROM files WHERE trashed IS NULL)"], []
     if file_id is not None:
         where.append("file_id=?"); args.append(int(file_id))
     if tags:
@@ -592,7 +592,7 @@ def suggest_candidates(con, limit=50, untagged_only=True):
     """File ids worth sending to the LLM: has content, no pending suggestions."""
     cond = "AND NOT EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id)" if untagged_only else ""
     return [r[0] for r in con.execute(
-        f"SELECT f.id FROM files f WHERE f.is_dir=0 AND f.status IN ('done','manual') {cond} "
+        f"SELECT f.id FROM files f WHERE f.trashed IS NULL AND f.is_dir=0 AND f.status IN ('done','manual') {cond} "
         "AND NOT EXISTS(SELECT 1 FROM tag_suggestions s WHERE s.file_id=f.id) ORDER BY f.mtime DESC LIMIT ?",
         (int(limit),))]
 

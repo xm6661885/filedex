@@ -13,7 +13,7 @@ class ApiTests(Base):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        from filedex.web import api_auth, api_files, api_tags, api_library, api_admin, api_agent  # noqa: F401
+        from filedex.web import api_auth, api_files, api_tags, api_storage, api_admin, api_agent  # noqa: F401
 
     def setUp(self):
         super().setUp()
@@ -86,16 +86,16 @@ class ApiTests(Base):
         self.assertEqual(r.status, 401)
         # path confinement
         self.assertEqual(self.call("GET", "/api/file?path=/etc/passwd")[0], 403)
-        # upload into Inbox, organize immediately
+        # upload waits in Inbox even if a removed organize parameter is sent
         st, up = self.call("POST", "/api/upload?name=pic.jpg&organize=1&tag=" + urllib.parse.quote("来源/iPhone"), b"\xff\xd8jpegdata",
                            headers={"Content-Type": "application/octet-stream"})
         self.assertEqual(st, 200, up)
-        self.assertEqual(up["path"], os.path.join(self.lib, "Pictures", "pic.jpg"))
+        self.assertEqual(up["path"], os.path.join(self.lib, "Inbox", "pic.jpg"))
         st, d = self.call("GET", f"/api/show?id={up['id']}")
         self.assertEqual([t["tag"] for t in d["tags"]], ["来源/iPhone"])
         # session-only endpoints refuse tokens
         self.assertEqual(self.call("GET", "/api/config")[0], 403)
-        self.assertEqual(self.call("POST", "/api/library/apply", {})[0], 403)
+        self.assertEqual(self.call("POST", "/api/storage/categories", {})[0], 403)
         # cookie login works for them; cross-origin cookie POST refused
         st, _ = self.call("POST", "/api/login", {"password": "wrong"}, auth=False)
         self.assertEqual(st, 403)
@@ -107,11 +107,9 @@ class ApiTests(Base):
         st, _ = self.call("POST", "/api/tags/add", {"ids": [fid], "tags": ["x"]},
                           headers={"Cookie": cookie, "Origin": "https://evil.example"}, auth=False)
         self.assertEqual(st, 403)
-        # library plan (dry run) for the Inbox
-        write(os.path.join(self.lib, "Inbox", "a.mp3"), b"id3", time.time() - 3600)
-        st, p = self.call("POST", "/api/library/plan", {})
-        self.assertEqual((st, p["summary"]["ops"]), (200, 1))
-        self.assertEqual(p["ops"][0]["category"], "Music")
+        st, p = self.call("GET", "/api/inbox")
+        self.assertEqual((st, p["total"]), (200, 1))
+        self.assertEqual(p["items"][0]["suggested"], "Pictures")
         # thumbnails reject non-media
         self.assertEqual(self.call("GET", f"/api/thumb?id={fid}")[0], 415)
 

@@ -1,172 +1,137 @@
-# Library: flat by type, structured by tags
+# Managed storage: flat by type, structured by tags
 
-## Why
+The only indexed location is `storage.root` (default `~/Storage`). Its top level
+contains configured categories, Inbox and internal `.fdx-*` directories. Physical
+folders carry file type or whole collections; everything else is hierarchical tags.
 
-A folder tree forces one answer to "where does this belong?". A sticker of 永雏塔菲 that
-was posted on 小红书 for the 广东城际开通 post belongs in four places at once, so
-folders end up duplicated, inconsistent, or forgotten.
-
-filedex splits the two jobs:
-
-* **Folders answer only "what kind of file is this"** — `Pictures/`, `Videos/`, `Music/`,
-  `Documents/`, `Software/`, `Archives/`, `Projects/`, `Others/`. They never change
-  meaning, so backups, sync rules and scripts can rely on them. Inside a category the files
-  are flat.
-* **Everything else is a tag** — `人物/永雏塔菲`, `来源/小红书`, `合集/广东城际开通`,
-  `机构/华南师范大学`, `时间/2026.09`… A file can have any number of them, and every tag is
-  a virtual folder (web **浏览** tab, `/api/tags/tree`, `filedex tag tree`, or the symlink
-  view).
-
-Projects are the exception: a code project is a unit (`.git`, build files, relative
-imports), so it is kept whole as `Projects/<name>/`.
-
-```
-~/Storage/
-├── Inbox/        drop zone; "整理" files everything here by type
-├── Pictures/     IMG_0049.JPG  1029.gif  证件照_1寸.png …
-├── Videos/
-├── Music/
-├── Documents/    pdf, office, md/txt, ebooks, fonts, design files …
-├── Software/     iso, img, wim, dmg, apk, exe …
-├── Archives/     zip, 7z, tar.gz …
-├── Projects/     CloudShelf/  WhisperDock/ …   (whole folders)
-└── Others/       anything without a category
-```
-
-## Categories (extensible)
-
-`library.categories` in the config is an ordered list; the first category whose `ext`
-list contains the file's extension wins, `"default": true` catches the rest and
-`"dirs": true` is where whole project folders go:
+## Configuration
 
 ```json
-{"name": "Ebooks", "ext": [".epub", ".mobi", ".azw3"]}
+{"storage": {
+  "root": "~/Storage", "inbox": "Inbox",
+  "categories": [
+    {"name":"Pictures","ext":[".jpg",".png"]},
+    {"name":"Documents","ext":[".txt",".pdf"]},
+    {"name":"Projects","dirs":true},
+    {"name":"Others","default":true}
+  ],
+  "inbox_poll_seconds":60,"auto_extract":true,"extract_batch":50,
+  "trash_days":30,"upload_max_mb":4096,"reserve_mb":2048,
+  "project_markers":[".git","package.json","pyproject.toml"]
+}}
 ```
 
-Adding a category is a config change (web: 设置 → 文件库). Put it before the category that
-used to claim those extensions, then refile what is already there:
+The shipped defaults have more extensions and categories. Extension categories are
+flat, including the single default category for unmatched extensions. Lookup is
+case-insensitive. An extension can belong to only one category. `dirs:true` categories
+accept whole direct-child folders and direct files, and never reorganize their contents.
+No extension list is allowed on a dirs category. Names are unique case-insensitively,
+nonempty, contain no slash, start with no dot and differ from the Inbox name. Extensions
+must start with a dot and be lowercase. Validation raises Chinese ValueError messages.
 
-```sh
-filedex library plan --rebalance     # preview
-filedex library apply --rebalance
+`config.load` translates legacy `library.root/categories/inbox/upload_max_mb/reserve_mb/
+project_markers` in memory to storage. It drops `roots`, `library`, and
+`scan_interval_minutes`. Saving writes only the new shape. The next full sync drops
+old out-of-scope index rows, without touching their files.
+
+## Inbox and organization
+
+All uploads land in Inbox. `dir=rel/folder` retains a folder upload's relative layout.
+Names/segments reject traversal, leading dots, separators, control characters and names
+longer than 240 UTF-8 bytes. Collisions become `name (2).ext`.
+
+Nothing leaves Inbox automatically. Inbox lists direct children with ids, metadata,
+tags, and extension suggestions. Folder suggestions exist only when all indexed files
+map to one extension category; project markers are informational, never auto-routing.
+
+`filedex storage organize ID... [-c CATEGORY|--split]` or `/api/inbox/organize`:
+
+- A file moves into its suggested category, or any explicitly chosen category.
+- A folder moves whole only into a dirs category, with all ids/tags/body retained.
+- Split sends individual files to their extension category. Their relative folder
+  path inside Inbox becomes a manual tag (`Inbox/旅行/2026/a.jpg` → `旅行/2026`).
+  Only empty directories are removed; excluded files remain in Inbox.
+
+Optional manual tags attach to all moved files. Moves use rename on the same filesystem,
+keep ids and are journaled. Uploads, organize and restore suffix collisions; explicit
+rename reports 409. A file renamed inside an extension category follows its new
+extension's category. A file inside a dirs-category collection stays there. Whole
+folders can be renamed/trashed only when direct children of Inbox or a dirs category.
+Folder creation/moving is otherwise restricted to uploads, categories and these whole
+collection operations. Tags provide all other organization.
+
+## Categories and layout repair
+
+POST the full ordered category list to `/api/storage/categories`. An item's `old_name`
+renames the folder and every indexed descendant in place. A nonempty category cannot
+be dropped. Extension changes do not move files immediately: preview
+`filedex storage rebalance`, then `filedex storage rebalance --apply`. Plans list at
+most 2000 operations but count all mismatches; execution processes bounded batches.
+
+`filedex storage check` reports stray root files, unknown top-level directories,
+nested directories inside flat categories and wrong-category files (up to 500).
+`/api/storage/fix` accepts paths in that current report and moves them into Inbox,
+keeping directory contents intact. Hidden `.fdx-*` internals are excluded.
+
+## Trash and recovery
+
+`filedex storage trash ID...` moves items under
+`.fdx-trash/<YYYYmmdd-HHMMSS>-<random>/<name>`, setting `trashed` and `trash_from` on
+all indexed descendants. Search, facets, rules, suggestions and stats exclude them;
+`trashed=1` explicitly searches trash. Their tags and ids remain attached.
+
+`filedex storage restore ID...` returns top-level trash items to `trash_from`, using a
+suffix on collision or Inbox when their old category was removed. The trash listing
+contains only top-level items. Session-only `/api/trash/empty` permanently deletes
+selected/all items and their index data. Daily purge does the same for items older
+than `trash_days`. Scans never delete trashed rows.
+
+## Indexing and CLI
+
+```
+filedex storage info
+filedex storage categories
+filedex storage inbox
+filedex storage organize 5 6 -c Pictures
+filedex storage organize 9 --split
+filedex storage rename 5 new.jpg
+filedex storage trash 5
+filedex storage restore 5
+filedex storage check
+filedex storage rebalance [--apply]
+filedex index --limit 50
+filedex index --no-scan --newest-first --limit 50
 ```
 
-Moves keep file ids, so tags, AI descriptions and manual edits stay attached.
+Only Inbox is periodically polled. Full sync is explicit for outside writers such as
+Samba/openlist. `/api/stop` pauses automatic extraction; `/api/extract` resumes it.
+Manual body edits survive scanning and reextract. Rules, manual/import/LLM tags and
+symlink views remain available. Views never include trashed files.
 
-## Tag dimensions (extensible)
+## Migration imports
 
-No dimension list is hard-coded. Conventions used so far:
+`library.py` and `filedex library plan|apply|undo|journals` remain for explicit migration
+specs, using storage.root/categories/project_markers/reserve_mb. There are no library
+HTTP endpoints, configured sources, Inbox specs or automatic import/organize commands.
 
-| dimension | for | examples |
-|---|---|---|
-| 人物 | people, characters, creators | 人物/永雏塔菲, 人物/晴小姐和池池 |
-| 主题 | topics, free hierarchy | 主题/地铁, 主题/操作系统/Windows/早期 |
-| 类型 | what the content *is* (not the file format) | 类型/表情包, 类型/翻唱, 类型/证件照, 类型/系统镜像 |
-| 来源 | where it came from | 来源/iCloud相册, 来源/小红书, 来源/Bilibili, 来源/收藏夹 |
-| 合集 | a set made together (a post, a trip, an album) | 合集/广东城际开通, 合集/千灯湖夜市 |
-| 项目 | projects | 项目/CloudShelf |
-| 机构 | organisations | 机构/华南师范大学 |
-| 时间 | periods/events not visible in mtime | 时间/2026.09, 时间/2026秋季学期 |
-| 状态 | workflow | 状态/收藏, 状态/待整理 |
-| 歌手 / 歌单 | music | 歌手/周杰伦, 歌单/史诗 |
-
-To introduce a new dimension, just use it. To reorganize, rename: `filedex tag mv 收藏
-状态/收藏` moves a whole subtree and merges into an existing tag; rules are updated.
-Tags can carry `color`, `icon`, `description` (`filedex tag meta 人物/永雏塔菲 --icon 🐱`).
-
-## How tags get there (low-maintenance first)
-
-1. **Import specs** turn the meaning of old folders into tags once, when files are copied
-   in (source `import`).
-2. **Rules** keep tags in sync forever (source `rule:N`): a saved search plus tag
-   templates, recomputed after every scan. Files that stop matching lose the tag.
-3. **AI suggestions** (source `llm`): the model reads the indexed description/summary/text
-   and proposes tags from the existing vocabulary; you accept or reject (web 整理 tab,
-   `filedex suggest`).
-4. **Manual** (source `manual`): file dialog, bulk "tag all results", API.
-
-Prefer the first two. A rule is cheaper than tagging 300 files by hand and never goes stale.
-
-## Rules
-
-```sh
-# every m4a whose tags/name mention 周杰伦
-filedex rule add -N 周杰伦 周杰伦 -e m4a -u ~/Storage/Music --add 歌手/周杰伦
-# one tag per project folder
-filedex rule add -N 项目目录 -u ~/Storage/Projects --add '项目/{1}'
-# rules can build on tags
-filedex rule add -N 塔菲视频 -t 人物/永雏塔菲 -e mp4 -e mov --add 类型/视频
-filedex rule preview …            # dry run with sample
-filedex rule ls | run | disable N | rm N
+```
+filedex library plan --spec migration.json
+filedex library apply --spec migration.json
+filedex library journals
+filedex library undo JOURNAL
 ```
 
-Placeholders: `{1}`..`{9}` folder levels below the first `-u`, `{dir}` the whole relative
-folder, `{parent}`, `{name}`, `{stem}`, `{ext}`, `{year}`, `{month}`.
+A spec is `{"sources":[spec,...]}`; each entry can have `path`, `mode` (copy or move),
+`tags`, `map`, `unmapped`, `names`, `projects`, `detect_projects`, `exclude` and
+`settle_minutes` (per-spec migration option, default 0). Folder maps use segment globs
+and tag templates (`{1}..{9}`, `{dir}`, `{parent}`, `{name}`, `{stem}`, `{ext}`, `{year}`,
+`{month}`). Project detection keeps migration collections whole. Copy imports record
+origin for incremental reruns. Byte-identical dedupes merge tags; move duplicates are
+parked in Inbox/.fdx-duplicates rather than deleted. Migration apply and undo require
+the caller's bulk lock. Undo of a copy retains the previous behavior: it removes only
+an unchanged imported copy while its source still exists. Storage move journals use
+the same JSONL format and can also be undone. Undoing an upload parks it in trash
+rather than deleting it. Journals are read backwards in bounded chunks.
 
-## Import specs
-
-`filedex library plan|apply --spec FILE.json` (web: `POST /api/library/plan|apply`).
-A spec file is `{"sources": [spec…]}`:
-
-```json
-{"path": "/mnt/extdisk/Storage/Pictures",
- "mode": "copy",
- "tags": ["来源/旧硬盘"],
- "map": {"永雏塔菲表情包": ["人物/永雏塔菲", "类型/表情包"],
-         "SCNU/2026.*": ["时间/{1}"],
-         "地铁打卡": {"skip": true},
-         "设计稿": {"tags": ["主题/设计"], "category": "Documents"}},
- "unmapped": ["合集/{dir}"],
- "names": {"*.ttf": ["类型/字体"]},
- "projects": false,
- "detect_projects": true,
- "exclude": ["README.md", "*.tmp"],
- "settle_minutes": 0}
-```
-
-* `mode` — `copy` keeps the source (records `origin`, so re-running only imports new
-  files); `move` relocates (Inbox).
-* `map` — keys are folder prefixes relative to `path`, one glob per segment. All matching
-  keys contribute tags; the most specific one decides `category`/`skip`.
-* `unmapped` — tags for files no `map` key matched.
-* `projects: true` — every top-level subfolder is a project; `detect_projects` also keeps
-  any folder containing a marker (`.git`, `package.json`, `pyproject.toml`, …,
-  `library.project_markers`) whole.
-* Always skipped: `.DS_Store`, `Thumbs.db`, partial downloads (`*.part`, `*.crdownload`…),
-  the global `exclude` patterns, symlinks, files modified less than `settle_minutes` ago.
-
-Name clashes in the flat folder become `name (old folder).ext`, then `name (2).ext`.
-Files with **identical bytes** already in the destination are not stored twice — the
-new location's tags are merged onto the existing file (`dedupe`; with `move`, the duplicate
-is parked in `Inbox/.fdx-duplicates/`, never deleted).
-
-Every apply writes a journal (`~/.local/share/filedex/library-journal/*.jsonl`).
-`filedex library undo JOURNAL` reverses it: copies are deleted only if unchanged since
-the import; moves go back if the old place is still free.
-
-## Inbox and other writers
-
-* Drop files (or whole folders) into `~/Storage/Inbox/`, upload via `POST /api/upload`, or
-  let a program write there. **整理收件箱** (or `filedex library apply --inbox`) moves them
-  by type; subfolder names become `合集/<folder>` tags (change via `library.inbox_map`).
-* `library.auto_organize: true` does this before every scheduled scan.
-* Programs that must keep writing to their own folder (BililiveRecorder, the SCNU
-  WeChat archive, the collect agent) can be listed in `library.sources` as specs with
-  `mode: copy`; each organize run imports only what is new (by `origin`). Or point them at
-  the Inbox directly.
-
-## Symlink views
-
-Set `views.dir` (e.g. `~/Storage-Views`) and run `filedex views` (or `views.auto`) to get
-`人物/永雏塔菲/1029.gif -> ~/Storage/Pictures/1029.gif` style trees for Finder, Samba or
-openlist. Read-only by convention: it is regenerated from the index every time and is
-never scanned.
-
-## Data safety
-
-* Tags live in the index database. A JSON export of everything that can't be recomputed
-  (manual/import/llm links, tag metadata, rules) is written at most daily to
-  `~/.local/share/filedex/tags-backup.json`, and before `clear`. `filedex tag export`/`import`
-  do the same on demand; imports match files by path, then by origin.
-* Scans detect moves/renames done outside filedex (same name+size+mtime, or unique
-  size+mtime+extension) and carry content and tags over. Ambiguous cases are not guessed.
+Manual/import/LLM tags and rules can be exported/imported. A daily JSON backup lives
+beside the database. No operation here requires changing the live store during tests.

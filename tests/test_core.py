@@ -59,13 +59,12 @@ class Base(unittest.TestCase):
         url = f"http://127.0.0.1:{self.llm.server_address[1]}/v1"
         self.cfg = config._merge(config.DEFAULT, {
             "db_path": os.path.join(self.dir, "index.db"),
-            "roots": [self.lib],
             "plugin_dirs": [os.path.join(config.REPO, "plugins")],
             "plugins": {"image_llm": {"enabled": False}, "text_llm": {"enabled": False},
                         "office": {"enabled": False}},
             "llm": {"default": "fake", "providers": {"fake": {"base_url": url, "api_key": "k", "model": "m",
                                                               "retries": 1}}},
-            "library": {"root": self.lib, "settle_minutes": 0, "reserve_mb": 0},
+            "storage": {"root": self.lib, "reserve_mb": 0},
         })
         os.makedirs(self.lib, exist_ok=True)
 
@@ -233,6 +232,7 @@ class MoveTests(Base):
         c = self.con()
         r = c.execute("SELECT f.id, f.status, fts.body FROM files f JOIN fts ON fts.rowid=f.id WHERE f.path=?",
                       (dst,)).fetchone()
+        self.assertEqual(r["id"], fid)
         self.assertEqual(r["status"], "manual")
         self.assertEqual(r["body"], "manual body zeta")
         self.assertEqual([t["tag"] for t in tags.of_file(c, r["id"])], ["主题/移动"])
@@ -314,50 +314,6 @@ class LibraryTests(Base):
         self.assertIsNone(self.fid(os.path.join(self.lib, "Pictures", "1.gif")))
         c.close()
 
-    def test_inbox_move_and_rebalance(self):
-        cfg = self.cfg
-        library.ensure_dirs(cfg)
-        inbox = library.inbox(cfg)
-        a = write(os.path.join(inbox, "旅行", "海边.jpg"), b"jpg")
-        b = write(os.path.join(inbox, "readme.weird"), b"???")
-        self.index()
-        c = self.con()
-        tags.add(c, [self.fid(a)], ["人物/我"]); c.commit(); c.close()
-        p = library.plan(cfg, [library.inbox_spec(cfg)], settle_minutes=0)
-        r = library.apply(cfg, p["ops"])
-        self.assertEqual(r["errors"], 0, r)
-        dst = os.path.join(self.lib, "Pictures", "海边.jpg")
-        self.assertTrue(os.path.isfile(dst))
-        self.assertTrue(os.path.isfile(os.path.join(self.lib, "Others", "readme.weird")))
-        self.assertFalse(os.path.exists(os.path.join(inbox, "旅行")))  # emptied dirs removed
-        c = self.con()
-        self.assertEqual({t["tag"] for t in tags.of_file(c, self.fid(dst))}, {"人物/我", "合集/旅行"})
-        c.close()
-        # identical file dropped again: parked, not deleted, tags merged
-        again = write(os.path.join(inbox, "海边.jpg"), b"jpg")
-        self.index()
-        c = self.con(); tags.add(c, [self.fid(again)], ["主题/海"]); c.commit(); c.close()
-        r = library.apply(cfg, library.plan(cfg, [library.inbox_spec(cfg)], settle_minutes=0)["ops"])
-        self.assertEqual(r["dedupe"], 1)
-        self.assertTrue(os.path.isfile(os.path.join(inbox, library.DUP_DIR, "海边.jpg")))
-        c = self.con()
-        self.assertIn("主题/海", {t["tag"] for t in tags.of_file(c, self.fid(dst))})
-        c.close()
-        # new category: .weird files belong to Documents now
-        cats = [dict(x) for x in cfg["library"]["categories"]]
-        cats[3]["ext"] = cats[3]["ext"] + [".weird"]
-        cfg2 = {**cfg, "library": {**cfg["library"], "categories": cats}}
-        rb = library.rebalance(cfg2)
-        self.assertEqual([os.path.relpath(o["dst"], self.lib) for o in rb["ops"]], ["Documents/readme.weird"])
-        library.apply(cfg2, rb["ops"])
-        self.assertTrue(os.path.isfile(os.path.join(self.lib, "Documents", "readme.weird")))
-
-    def test_plan_requires_indexed_root(self):
-        cfg = {**self.cfg, "roots": [self.src]}
-        with self.assertRaises(ValueError):
-            library.apply(cfg, [])
-
-
 # ---------------------------------------------------------------- llm + tokens + config
 class MiscTests(Base):
     def test_llm_resolve(self):
@@ -390,8 +346,8 @@ class MiscTests(Base):
         self.assertEqual(back["web"]["password"], self.cfg["web"]["password"])
 
 
-def tearDownModule():
-    shutil.rmtree(TMP, ignore_errors=True)
+import atexit
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 
 
 if __name__ == "__main__":

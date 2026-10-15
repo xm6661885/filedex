@@ -1,100 +1,91 @@
 # filedex architecture
 
-Small, stdlib-first, single-process service for a low-spec host (1.8 GB RAM, Atom CPU).
-One SQLite database; the web server, CLI and background jobs share the same modules.
+A managed file store and searchable tag database for a small host (Python stdlib,
+SQLite, existing extractor dependencies). One `storage.root`, normally `~/Storage`.
+The CLI and HTTP server call the same storage functions; there are no indexed roots
+or automatic import sources.
 
-```
-            ┌──────────── web/ (HTTP JSON API + static UI) ────────────┐
- browser ── │ server.py  routes, auth (cookie | Bearer | signed link),  │ ── iOS app / scripts
-            │            jobs, scheduler                                │
-            │ api_files  api_tags  api_library  api_admin  api_agent    │
-            └──────────────────────────┬───────────────────────────────┘
- cli.py + cli_tags.py + cli_library.py │        (same functions)
-            ┌──────────────────────────┴───────────────────────────────┐
-            │ indexer.py   scan → move detection → extract → rules      │
-            │ tags.py      tag tree, rules, LLM suggestions, export     │
-            │ library.py   flat-by-type storage: plan / apply / undo    │
-            │ views.py     symlink tree export                          │
-            │ agent.py     read-only SQL search agent                   │
-            │ llm.py       providers → OpenAI-compatible chat           │
-            │ plugins.py   extractor discovery (plugins/<name>/)        │
-            │ db.py        schema, migrations, search/_build, facets    │
-            │ config.py  util.py  tokens.py                             │
-            └──────────────────────────────────────────────────────────┘
-```
+## Modules
+
+| module | responsibility |
+|---|---|
+| `storage.py` | categories, Inbox publication/listing/polling, organize/split, rename, trash/restore/empty/purge, layout check/fix, rebalance |
+| `library.py` | migration import specs: plan/apply/undo, summaries and compatible JSONL journals |
+| `indexer.py` | full scan, metadata registration, stable-id relocation, bounded extraction, after-index rules/backups/views |
+| `db.py` | schema v3, migrations, shared search/facet/tag/rule/bulk predicates |
+| `config.py` | new config defaults, one-time in-memory legacy translation, shared Chinese category validation, secret masking |
+| `tags.py`, `views.py` | hierarchical tags, rules, suggestions, backups and generated symlink views |
+| `cli.py`, `cli_storage.py`, `cli_library.py`, `cli_tags.py` | shared backend commands |
+| `web/server.py` | HTTP dispatch, auth, confined paths, child indexing, in-process jobs, Inbox/extraction scheduler |
+| `web/api_storage.py`, `api_files.py`, `api_admin.py` | storage, file/search and extraction/settings API; other route modules retain their roles |
+| `llm.py`, `plugins.py`, `agent.py`, `tokens.py` | providers/extractors, read-only agent and authentication tokens |
 
 ## Data model
 
-| table | purpose |
-|---|---|
-| `files` | one row per path: metadata, extractor `plugin`, `status`, `origin` (import source), `seen` (scan generation) |
-| `fts` | FTS5 trigram (`name`, `path`, `body`), `rowid = files.id` |
-| `tags` | tag tree; `name` is the full `/` path (unique, case-insensitive), `parent_id`, display metadata, `pinned` |
-| `file_tags` | `(file_id, tag_id, source)`; source = `manual` · `import` · `llm` · `rule:<id>` — the same tag can be present for several reasons, removing one reason keeps the others |
-| `rules` | saved search (`query` + JSON `filters`) → JSON tag templates, `ord` |
-| `tag_suggestions` | LLM proposals `(file_id, tag, state)` |
-| `meta` | generation, scan state, `schema_version` |
+`files` has stable integer ids, absolute path/dir/name/ext, metadata, plugin/status,
+origin and scan generation. Schema v3 adds `trashed REAL` (NULL means live) and
+`trash_from TEXT`. A trashed folder and its indexed descendants retain ids, body and
+tags, with paths relocated under `.fdx-trash`. The FTS5 trigram table uses file ids as
+rowids. `tags`, `file_tags`, `rules`, `tag_suggestions` and `meta` retain their schemas.
 
-Migrations live in `db._migrate()` (gated by `schema_version`); `db.init()` runs them once
-before read-only connections.
+`db._build()` excludes trashed files by default for search, facets, tag tree, rules
+and bulk selection; `trashed=True` selects trash instead. Stats and suggestions ignore
+trash. Agent SQL reads a live files view; FTS queries must directly join that view
+(`FROM fts JOIN files f ON f.id=fts.rowid`), so raw trashed text is not exposed. Shared filters include repeatable `category` (OR; path below root/category)
+and `trashed=1`. API search rows include a computed category; show includes trashed.
 
-Ids are stable as long as a path is tracked: the library's own moves rename rows in place
-(`Indexer.relocate`), and scans pair vanished rows with new ones (`Indexer._match_moves`),
-so content, manual edits and tags survive external `mv` too.
+## Writes and safety
 
-## Indexing pipeline (`indexer.py`)
+Every public storage mutation takes `util.acquire_lock`, or accepts `locked=True`
+when the caller already holds that lock. Web rebalance jobs use `State.start_job`'s
+lock; CLI indexing and migration apply/undo also use the bulk lock. SQLite WAL
+supports small concurrent tag/manual edits.
 
-1. **scan** — `os.scandir` walk of `roots` (excludes, hidden, `.fdx-*`, `views.dir`), batched upsert.
-   Size/mtime/plugin change → `pending`.
-2. **move detection** — pairs vanished vs. new rows; carries body/status/tags/origin.
-3. **delete** rows not seen in this generation (complete scans only).
-4. **extract** — thread pool, plugins return text; single writer commits in batches; resumable.
-5. **after_index** — run rules, daily tag backup, optional symlink views.
+Storage moves use same-filesystem `os.rename`, followed by `Indexer.relocate`, never
+deleting/reinserting the moved row. Names are checked as single segments. Real paths
+must stay inside storage, cannot traverse symlinks, and public operations reject
+`.fdx-*` paths. Uploads stream to an internal stage, then publish under Inbox with a
+collision suffix. Every move records the migration-compatible JSONL shape (`op`,
+`mode`, `src`, `dst`, `tags`, `size`, `mtime`; storage records also capture trash state)
+in `<db parent>/library-journal/`. Undo accepts these journals (upload undo parks the file in trash). Empty/purge trash are
+the destructive store operations. See LIBRARY.md for migration-copy undo semantics.
 
-Only one bulk writer runs at a time (`flock` on `<db>.lock`): CLI `index`, the web's child
-indexer process, library apply/undo. Small edits (tags, manual body) are short transactions
-and can run concurrently (SQLite WAL, busy timeout).
+## Scanning and extraction
 
-## Search (`db._build`)
+Full scans happen on demand through `/api/sync` or `filedex index`. The only scope is
+storage.root. Scandir skips `.fdx-*` at every level and confines followed symlinks.
+Metadata upserts are batched. SQL temporary tables match unique vanished/new file
+metadata without loading the candidate population into Python; old ids survive.
+Unseen live rows (including old out-of-scope roots) are deleted in batches. Trashed
+rows are never removed by a scan. `register`/`register_dir`/`relocate` use
+`db.live_generation()` for writes outside a scan.
 
-All filtering is built in one place and reused by search, facets, the tag tree, rules,
-bulk tagging and suggestions. Tag filters expand a tag to its subtree (`TagIndex`, an
-in-memory snapshot of the small `tags` table) and become `EXISTS` subqueries.
-See CLAUDE.md for the substring semantics that must not regress.
+Extraction has a bounded thread pool and a single database writer. `--no-scan`
+extracts pending rows only; `--newest-first` orders by descending id. Manual body rows
+are preserved. After indexing, rules, daily tag backups and optional views run.
 
-## LLM (`llm.py`)
+## Scheduler and jobs
 
-`cfg.llm.providers` holds endpoints (base_url, api_key, default model, timeout, retries,
-token-limit parameter, extra body). Every user — `agent`, `suggest`, and plugins whose
-manifest says `"llm": true` — stores only `{provider, model}`; `llm.resolve()` merges them.
-Plugins receive the resolved settings as `options["llm"]` (`plugins.discover`).
+The scheduler polls only the Inbox tree every `storage.inbox_poll_seconds`, registering
+new/changed entries and dropping vanished Inbox rows; it never organizes them. It
+purges expired trash once per day. If `auto_extract` is enabled, pending work exists,
+and extraction is not paused or busy, it runs a child process:
 
-## Web (`web/`)
+```
+filedex index --no-scan --limit <extract_batch> --newest-first --trace
+```
 
-`server.py` has the request handler, `@route(method, path, auth)` registry, auth
-(`auth=True` cookie or token, `"session"` browser login only, `False` public), the
-`State` (console, jobs, scheduler) and a `/api/v1/*` alias. Each `api_*.py` registers
-its routes on import. Static UI: `static/index.html` + `app.js` + `app.css`, no build step.
+It continues productive batches immediately and backs off when plugins cannot make
+progress. `/api/sync` queues a scan plus one limited extraction batch. `/api/stop`
+kills the extraction process group and pauses automatic extraction until `/api/extract`.
+Status exposes that pause and live pending/Inbox/trash counts. No periodic full scan,
+settling timer, source importer or automatic organizer remains.
 
-Background work: indexing runs as a child process (`filedex.cli index --trace`) so stop
-can kill it instantly; library apply/undo and LLM suggestions run as in-process jobs
-(`State.start_job`) with progress in the console log.
-
-## Extension points
-
-| want | do |
-|---|---|
-| new file type → text | add `plugins/<name>/plugin.json` + `main.py` (`extract(path, options)`); route with `ext_map` |
-| model-backed plugin | `"llm": true` in plugin.json, read `options["llm"]`, call `filedex.llm.chat` |
-| new tag dimension | just use it (`新维度/值`) — no code |
-| new library category | add to `library.categories`, then `library apply --rebalance` |
-| auto-import a folder | add a spec to `library.sources` (+ `auto_organize`) |
-| new API endpoint | add a function with `@route` in the matching `web/api_*.py` |
-| new tag source | write `file_tags` with a new `source` string; `tags.NON_RULE_SOURCES` lists the user-editable ones |
-| per-tag UI | `tags.color/icon/description` (already in the API) |
-| other clients | Bearer tokens + `/api/v1`, signed links for media; see API.md |
+API version 3 retains `/api/v1` aliases and existing cookie/Bearer/signed-link auth.
+Session-only storage/settings operations are specified in API.md. Frontend static
+files are independent of this backend change.
 
 ## Tests
 
-`tests/` (stdlib `unittest`, temp dirs, fake LLM server):
-`.venv/bin/python -m unittest discover -s tests`.
+`.venv/bin/python -m unittest discover -s tests` uses scratch storage, databases and
+config, with a local fake LLM and temporary HTTP servers. No live store is required.

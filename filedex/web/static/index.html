@@ -1,133 +1,171 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>filedex</title><meta name="theme-color" content="#F0EEE6">
 <link rel="stylesheet" href="/app.css"></head><body>
-<div id="login" class="hide"><main><div class="card" style="max-width:340px;margin:15vh auto">
-<h2 style="margin-top:0">filedex</h2><form id="lf"><label for="pw">密码</label>
-<input id="pw" type="password" autocomplete="current-password" style="width:100%"><p class="err" id="lerr" role="alert"></p>
-<button class="p">登录</button></form></div></main></div>
-<div id="app" class="hide">
-<header><b>filedex</b><nav id="nav">
-<button data-t="search" aria-current="page">搜索</button><button data-t="browse">浏览</button><button data-t="agent">Agent</button><button data-t="organize">整理</button><button data-t="files">文件</button><button data-t="status">状态</button>
-<button data-t="config">设置</button></nav>
-<span style="flex:1"></span><button class="s" id="logout">退出</button></header>
-<main>
-<section id="t-search">
-<form class="card" id="sf"><div class="row">
-<input class="grow" id="q" placeholder='子串严格匹配，空格分隔多个条件（AND），"引号" 保留空格' aria-label="搜索词">
-<select id="field" aria-label="字段"><option value="all">全部</option><option value="name">文件名</option><option value="path">路径</option><option value="content">内容</option></select>
-<select id="sort" aria-label="排序"><option value="rank">相关度</option><option value="mtime">修改时间</option><option value="size">大小</option><option value="name">名称</option></select>
-<label class="ck"><input type="checkbox" id="fast"> 快速（仅名称/路径）</label><button class="p">搜索</button></div>
-<details id="search-filters"><summary>高级筛选<span id="filter-count"></span></summary>
-<p class="meta">可按后缀（如 md,pdf）、目录前缀（如 /home/user/docs）、修改时间（如 7d 或 2026-01-01）和文件大小（如 1M）缩小范围，多个已填条件需同时满足。</p>
-<div class="row" id="filters" style="margin-top:8px">
-<input id="ext" placeholder="后缀 如 md,pdf" size="12" aria-label="后缀">
-<input id="under" placeholder="目录前缀 /home/..." size="22" aria-label="目录">
-<input id="after" placeholder="之后 7d / 2026-01-01" size="16" aria-label="修改时间之后">
-<input id="before" placeholder="之前" size="10" aria-label="修改时间之前">
-<input id="min_size" placeholder="最小 1M" size="8" aria-label="最小大小">
-<input id="max_size" placeholder="最大" size="8" aria-label="最大大小">
-<input id="stag" placeholder="标签 如 人物/永雏塔菲" size="22" aria-label="必须有的标签（逗号分隔）" list="taglist">
-<input id="sntag" placeholder="排除标签" size="14" aria-label="排除的标签（逗号分隔）" list="taglist">
-<label class="ck"><input type="checkbox" id="suntag"> 仅未打标签</label></div></details></form>
-<div class="card" id="results" aria-live="polite"></div>
-<div class="row" id="more" style="justify-content:center"></div>
-</section>
-<section id="t-browse" class="hide">
-<div class="card"><div class="row"><nav class="crumbs grow" id="bcrumbs" aria-label="标签路径"></nav>
-<input id="bq" class="grow" placeholder="在当前视图内搜索" aria-label="在当前视图内搜索" style="max-width:260px">
-<select id="bsort" aria-label="排序"><option value="mtime">最新</option><option value="name">名称</option><option value="size">大小</option><option value="rank">相关度</option></select>
-<select id="bkind" aria-label="类型"><option value="">全部类型</option></select></div>
-<div id="bfolders" class="folders"></div></div>
-<div class="card"><div class="row"><span id="bhead" class="meta grow"></span><button class="s" id="bmode" type="button">网格</button><button class="s" id="bbulk" type="button">给这些文件打标签</button></div>
-<div id="bfiles"></div><div class="row" id="bmore" style="justify-content:center;margin-top:8px"></div></div>
-</section>
-<section id="t-organize" class="hide">
-<div class="card"><h3>收件箱</h3><p class="meta" id="olib"></p>
-<p class="meta">把文件放进收件箱（或用 App / <code>POST /api/upload</code> 上传），整理时按类型移入对应文件夹；收件箱里的子文件夹名会变成 <code>合集/…</code> 标签。相同内容的文件不会重复保存。</p>
-<div class="row"><button class="s" id="oplan" type="button">预览整理</button><button class="p" id="oapply" type="button">整理收件箱</button>
-<label class="ck"><input type="checkbox" id="oauto"> 含自动来源</label><span id="omsg" class="meta"></span></div>
-<div id="oplanv" class="tbl" style="margin-top:8px"></div></div>
-<div class="card"><h3>AI 标签建议 <span class="meta" id="scount"></span></h3>
-<p class="meta">让模型阅读索引内容（摘要、图片描述、全文节选），从已有标签里挑选或提出新标签。建议需要你确认后才会生效（来源记为 AI 建议）。</p>
-<div class="row"><input id="sq" class="grow" placeholder="限定范围：搜索词（留空 = 最近未打标签的文件）"><input id="sn" type="number" min="1" max="500" value="20" style="width:80px" aria-label="数量">
-<button class="s" id="srun" type="button">生成建议</button><button class="s" id="sref" type="button">刷新</button></div>
-<div id="slist" style="margin-top:8px"></div></div>
-<div class="card"><h3>标签规则</h3>
-<p class="meta">规则 = 保存的搜索 + 标签。每次索引后自动重算：新文件自动打上，不再匹配的自动去掉。标签可用占位符：<span id="rph"></span></p>
-<div id="rlist" class="tbl"></div>
-<details id="redit"><summary>新建 / 编辑规则</summary>
-<input type="hidden" id="rid"><label for="rname">名称</label><input id="rname" style="width:100%">
-<label for="rquery">搜索词（同搜索语法，可留空）</label><input id="rquery" style="width:100%">
-<div class="row"><div class="grow"><label for="runder">目录（under，每行一个）</label><textarea id="runder" rows="2"></textarea></div>
-<div><label for="rext">后缀</label><input id="rext" size="14" placeholder="jpg,png"></div>
-<div><label for="rfield">字段</label><select id="rfield"><option value="all">全部</option><option value="name">文件名</option><option value="path">路径</option><option value="content">内容</option><option value="fast">文件名+路径</option></select></div></div>
-<div class="row"><div><label for="rtag">需有标签</label><input id="rtag" size="18" list="taglist"></div><div><label for="rnot">排除标签</label><input id="rnot" size="18" list="taglist"></div>
-<div><label for="rregex">路径正则</label><input id="rregex" size="18"></div></div>
-<label for="rtags">打的标签（每行一个）</label><textarea id="rtags" rows="2" placeholder="人物/永雏塔菲&#10;项目/{1}"></textarea>
-<div class="row" style="margin-top:8px"><button class="s" id="rprev" type="button">预览匹配</button><button class="p" id="rsave" type="button">保存并运行</button><button class="s" id="rnew" type="button">清空</button><span id="rmsg" class="meta"></span></div>
-<div id="rprevv" class="tbl"></div></details></div>
-<div class="card"><h3>标签管理</h3><p class="meta">重命名可以移动整个子树（如 <code>收藏</code> → <code>状态/收藏</code>）；目标已存在时会合并。规则里的标签会一起更新。</p>
-<div class="row"><input id="tfrom" placeholder="原标签" list="taglist"><span>→</span><input id="tto" placeholder="新标签"><button class="s" id="tmv" type="button">重命名/合并</button>
-<button class="s" id="tdel" type="button">删除原标签</button><a class="s" href="/api/tags/export" download="filedex-tags.json">导出备份</a><span id="tmsg" class="meta"></span></div></div>
-</section>
-<section id="t-agent" class="hide">
-<div class="agent-top"><form class="card" id="agent-form"><div class="row"><input class="grow" id="agent-q" placeholder="描述要找的文件、内容或筛选条件，也可以继续追问" aria-label="向 Agent 提问"><button class="p" id="agent-go">发送</button><button class="s hide" type="button" id="agent-stop">停止</button></div></form>
-<div class="agent-tabs"><button class="s" data-agent-tab="chat" aria-current="page">对话</button><button class="s" data-agent-tab="files">找到的文件 <span id="agent-count">0</span></button><span class="spacer"></span><button class="s" id="agent-clear" type="button">清除对话</button></div></div>
-<div id="agent-chat"><div id="agent-feed"><div class="card agent-empty">输入问题后，Agent 会查询索引并展示调用过程。</div></div></div>
-<div id="agent-files" class="hide"><div class="card" id="agent-file-list"><div class="agent-empty">查询到的文件会显示在这里。</div></div><div class="row" id="agent-file-pages" style="justify-content:center"></div></div>
-</section>
-<section id="t-files" class="hide"><div class="card">
-<div class="row"><button class="s" id="fup">↑ 上一级</button><button class="s" id="froots">索引目录</button><b id="fcwd" class="grow" style="word-break:break-all;font-family:ui-monospace,monospace;font-size:13px"></b></div>
-<div id="fl" style="margin-top:8px"></div></div></section>
-<section id="t-status" class="hide"><div class="card"><div class="row">
-<button class="p" id="reidx">开始索引</button><button class="s" id="retry">重试失败项</button><button class="s" id="stop">停止当前任务</button><button class="s" id="refresh">刷新</button><button class="s" id="clear">清除全部索引</button><span id="smsg" class="meta"></span></div>
-<div id="st" class="tbl" style="margin-top:12px"></div></div>
-<div class="card"><h3 style="margin-top:0">控制台</h3><pre id="con" style="height:260px;overflow:auto;margin:0;padding:8px;background:#222;color:#ddd;font-size:12px;white-space:pre-wrap;word-break:break-all;border-radius:6px"></pre></div>
-<div class="card"><h3 style="margin-top:0">最近错误</h3><div id="errs" class="tbl"></div></div>
-<div class="card"><h3 style="margin-top:0">最近跳过</h3><div class="meta" style="margin-bottom:6px">跳过的扩展名（全部）</div><div id="skip-exts"></div><div id="skipped" class="tbl" style="margin-top:12px"></div></div></section>
-<section id="t-config" class="hide"><div class="card"><h3 style="margin-top:0">模型服务（LLM providers）</h3>
-<p class="meta">所有用到模型的地方（Agent、图片/代码摘要插件、标签建议）都从这里选择服务。兼容 OpenAI Chat Completions，Base URL 含 <code>/v1</code>，自部署（vLLM / Ollama / LM Studio / new-api 等）同样可用。</p>
-<div id="provs"></div><div class="row" style="margin-top:8px"><button class="s" id="padd" type="button">添加服务</button>
-<label class="ck">默认服务 <select id="pdef"></select></label></div>
-<h4>使用方</h4><div id="pusers" class="eg"></div></div>
-<div class="card"><h3 style="margin-top:0">文件库</h3>
-<label for="lroot">库根目录（按类型平铺；需同时在“索引目录”里）</label><input id="lroot" style="width:100%" placeholder="/home/you/Storage">
-<div class="row"><label class="ck"><input type="checkbox" id="lauto"> 定时索引前自动整理收件箱（及自动来源）</label>
-<div><label for="lsettle">文件静置分钟（仍在写入的文件先跳过）</label><input id="lsettle" type="number" min="0" style="width:90px"></div></div>
-<label for="lcats">类别（JSON，按顺序匹配后缀；可新增类别，改后用“整理”页或 <code>filedex library apply --rebalance</code> 重新归位）</label><textarea id="lcats" rows="6"></textarea>
-<label for="vdir">符号链接视图目录（可选；按标签生成软链接树，供 Finder/Samba/openlist 浏览）</label><input id="vdir" style="width:100%" placeholder="/home/you/Storage-Views">
-<label class="ck"><input type="checkbox" id="vauto"> 每次索引后自动重建视图</label></div>
-<div class="card"><h3 style="margin-top:0">API Token（App / 脚本）</h3>
-<p class="meta">请求头 <code>Authorization: Bearer &lt;token&gt;</code>，权限等同登录（但不能改设置）。Token 只显示一次。</p>
-<div id="toks" class="tbl"></div><div class="row" style="margin-top:8px"><input id="tokname" placeholder="名称，如 iPhone"><button class="s" id="tokadd" type="button">创建</button></div><pre id="toknew" class="hide"></pre></div>
-<div class="card">
-<h3 style="margin-top:0">Agent</h3>
-<p class="meta">服务和模型在“模型服务 → 使用方”里选择（需要支持工具调用）。</p>
-<div class="row"><div><label for="agent-reasoning">推理强度</label><select id="agent-reasoning"><option value="">跟随模型默认</option><option value="none">关闭（none）</option><option value="minimal">极低</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">超高</option><option value="max">最大</option></select></div>
-<div><label for="agent-tokens">输出 Token 上限</label><input id="agent-tokens" type="number" min="256" max="20000" step="1" value="3000" style="width:115px"></div>
+<div id="login" class="hide"><main class="narrow"><form class="card login" id="lf">
+<h1>filedex</h1><label for="pw">Password</label>
+<input id="pw" type="password" autocomplete="current-password"><p class="err" id="lerr" role="alert"></p>
+<button class="p wide">Sign in</button></form></main></div>
 
-<div><label for="agent-temperature">Temperature（留空不发送）</label><input id="agent-temperature" type="number" min="0" max="2" step="0.1" placeholder="默认" style="width:100px"></div></div>
-<p class="meta">推理强度会发送 reasoning_effort；部分模型不支持 none 或 temperature。只有接口实际返回推理文本时，过程里才会显示推理内容。</p>
-<label for="agent-extra">额外请求参数 JSON（适配供应商专有设置，例如是否启用推理；不能覆盖模型、消息和工具）</label><textarea id="agent-extra" rows="3" placeholder="{}"></textarea>
-<hr style="border:0;border-top:1px solid var(--line);margin:22px 0">
-<label for="roots">索引目录（每行一个）</label><textarea id="roots" rows="4"></textarea>
-<label for="exclude">排除（每行一个 glob，匹配文件名，含 / 时匹配路径）</label><textarea id="exclude" rows="5"></textarea>
-<div class="row"><div><label for="conc">并发数</label><input id="conc" type="number" min="1" max="16" size="4"></div>
-<div><label for="intv">定时扫描间隔（分钟，0=关闭）</label><input id="intv" type="number" min="0" size="6"></div></div>
-<details><summary>高级：完整配置 JSON</summary><label for="raw">完整配置 JSON（ext_map 设置后缀使用哪个插件；插件敏感参数显示为 __unchanged__ 表示保持原值）</label>
-<textarea id="raw" rows="22"></textarea></details>
+<div id="app" class="hide">
+<header id="top">
+ <b class="brand">filedex</b>
+ <nav id="nav" aria-label="Main">
+  <a href="#files" data-v="files">Files</a><a href="#agent" data-v="agent">Agent</a>
+  <a href="#tags" data-v="tags">Tags</a><a href="#settings" data-v="settings">Settings</a>
+ </nav>
+ <span class="grow"></span>
+ <button class="chip-btn hide" id="jobchip" type="button" title="Background job"></button>
+ <button class="p" id="upbtn" type="button" aria-haspopup="menu" aria-expanded="false">Upload</button>
+ <div class="menu hide" id="upmenu" role="menu">
+  <button type="button" role="menuitem" id="up-files">Files…</button>
+  <button type="button" role="menuitem" id="up-dir">Folder…</button>
+ </div>
+ <input type="file" id="fpick" multiple class="hide"><input type="file" id="dpick" webkitdirectory multiple class="hide">
+ <button class="s icon" id="logout" type="button" title="Sign out" aria-label="Sign out">⏻</button>
+</header>
+
+<!-- Files -->
+<section id="v-files" class="view">
+ <aside id="side" aria-label="Folders and tags">
+  <div class="side-sec"><div class="side-h">Storage</div><div id="cats" role="list"></div></div>
+  <div class="side-sec"><div class="side-h">Tags <button type="button" class="link" id="side-tags-all">Manage</button></div><div id="stree" class="stree"></div></div>
+  <div class="side-foot meta" id="disk"></div>
+ </aside>
+ <div id="fmain">
+  <div class="toolbar">
+   <button class="s icon mob" id="side-open" type="button" aria-label="Folders and tags">☰</button>
+   <form id="sf" class="search" role="search"><input id="q" type="search" placeholder="Search names, paths and contents" aria-label="Search" autocomplete="off"></form>
+   <select id="sort" aria-label="Sort"><option value="mtime">Newest</option><option value="name">Name</option><option value="size">Size</option><option value="rank">Relevance</option></select>
+   <button class="s icon" id="mode" type="button" aria-label="Toggle grid / list">▦</button>
+   <button class="s icon" id="adv-btn" type="button" aria-expanded="false" aria-controls="adv" aria-label="Filters">⚲</button>
+  </div>
+  <div id="adv" class="card adv hide">
+   <div class="grid-form">
+    <label>Extension<input id="f-ext" placeholder="md,pdf"></label>
+    <label>Modified after<input id="f-after" placeholder="7d / 2026-01-01"></label>
+    <label>Modified before<input id="f-before" placeholder="2026-10-01"></label>
+    <label>Min size<input id="f-min" placeholder="1M"></label>
+    <label>Max size<input id="f-max" placeholder="1G"></label>
+    <label>Exclude tags<input id="f-ntag" list="taglist" placeholder="comma separated"></label>
+    <label>Match in<select id="f-field"><option value="all">Name, path and contents</option><option value="fast">Name and path only (fast)</option><option value="name">File name</option><option value="content">Contents</option></select></label>
+    <label class="ck"><input type="checkbox" id="f-untag"> Untagged only</label>
+   </div>
+   <p class="meta">Search: spaces = all terms, <code>-word</code> excludes, <code>a|b</code> either, <code>"two words"</code> exact phrase.</p>
+   <div class="row"><button class="s" type="button" id="adv-clear">Clear filters</button></div>
+  </div>
+  <div id="chips" class="fchips"></div>
+  <div id="subtags" class="subtags"></div>
+  <div id="fhead" class="fhead"></div>
+  <div id="flist" aria-live="polite"></div>
+  <div id="fpager" class="pager"></div>
+ </div>
+ <div id="selbar" class="selbar hide" role="toolbar" aria-label="Selection actions"></div>
+</section>
+<!-- Agent -->
+<section id="v-agent" class="view hide"><div class="page">
+ <div class="agent-top"><form class="card" id="agent-form"><div class="row"><input class="grow" id="agent-q" placeholder="Describe the files, content or filters you're looking for. Follow-ups work too." aria-label="Ask the agent"><button class="p" id="agent-go">Send</button><button class="s hide" type="button" id="agent-stop">Stop</button></div></form>
+ <div class="agent-tabs"><button class="s" type="button" data-agent-tab="chat" aria-current="page">Chat</button><button class="s" type="button" data-agent-tab="files">Files found <span id="agent-count">0</span></button><span class="grow"></span><button class="s" id="agent-clear" type="button">Clear chat</button></div></div>
+ <div id="agent-chat"><div id="agent-feed"><div class="card agent-empty">Ask a question. The agent queries the index and shows each step.</div></div></div>
+ <div id="agent-files" class="hide"><div class="card" id="agent-file-list"><div class="agent-empty">Files the agent finds show up here.</div></div><div class="pager" id="agent-file-pages"></div></div>
+</div></section>
+
+<!-- Tags -->
+<section id="v-tags" class="view hide"><div class="page">
+ <div class="card"><div class="row"><h2 class="grow">Tags</h2><input id="tl-q" type="search" placeholder="Filter tags" aria-label="Filter tags"><a class="s" href="/api/tags/export" download="filedex-tags.json">Export backup</a></div>
+  <p class="meta">Use <code>/</code> for hierarchy. Filtering by a parent tag includes all its children. Renaming moves the whole subtree and merges into the target if it exists.</p>
+  <div id="tl" class="tbl"></div></div>
+ <div class="card"><div class="row"><h2 class="grow">AI tag suggestions <span class="meta" id="scount"></span></h2></div>
+  <p class="meta">A model reads the extracted content (summaries, image descriptions, text excerpts) and picks existing tags or proposes new ones. Nothing changes until you accept.</p>
+  <div class="row"><input id="sq" class="grow" placeholder="Scope: search terms (empty = recent untagged files)"><input id="sn" type="number" min="1" max="500" value="20" aria-label="How many" class="num">
+   <button class="s" id="srun" type="button">Suggest</button><button class="s" id="sref" type="button">Refresh</button></div>
+  <div id="slist"></div></div>
+ <div class="card"><div class="row"><h2 class="grow">Rules</h2><button class="s" type="button" id="rnew">New rule</button></div>
+  <p class="meta">A rule is a saved search plus the tags to apply. Rules re-run when files change: new matches get the tags, and files that stop matching lose them.</p>
+  <div id="rlist" class="tbl"></div></div>
+</div></section>
+
+<!-- Settings -->
+<section id="v-settings" class="view hide"><div class="page">
+ <nav class="subnav" id="setnav" aria-label="Settings sections"><a href="#settings/storage">Storage</a><a href="#settings/index">Extraction</a><a href="#settings/llm">Models</a><a href="#settings/plugins">Plugins</a><a href="#settings/tokens">API Token</a></nav>
+ <div data-set="storage">
+  <div class="card"><h2>Storage folder</h2><p class="meta" id="st-root"></p>
+   <p class="meta">Folders are flat, one per file type. You can't create subfolders; tags hold all other structure. Uploads land in the Inbox until you file them. In a “whole folders” category (like Projects), each folder is kept as is.</p></div>
+  <div class="card"><div class="row"><h2 class="grow">Categories</h2><button class="s" type="button" id="cat-add">Add category</button></div>
+   <p class="meta">Extensions are matched top to bottom and the first match wins. Anything unmatched goes to the default category. Click an extension to remove it; type one and press Enter to add it.</p>
+   <div id="cat-list"></div>
+   <div class="row sticky-act"><button class="p" type="button" id="cat-save">Save categories</button><button class="s" type="button" id="cat-reset">Discard changes</button><span id="cat-msg" class="meta"></span></div></div>
+  <div class="card"><h2>Check and repair</h2><p class="meta">After changing files outside filedex (openlist, Samba), sync the index and check the folder layout.</p>
+   <div class="row"><button class="s" type="button" id="sync">Sync index</button><button class="s" type="button" id="rb-prev">Preview re-sort</button><button class="s" type="button" id="chk">Check layout</button><span id="chk-msg" class="meta"></span></div>
+   <div id="chk-out" class="tbl"></div></div>
+ </div>
+ <div data-set="index" class="hide">
+  <div class="card"><div class="row"><h2 class="grow">Content extraction</h2><span id="ix-state" class="meta"></span></div>
+   <p class="meta">New files have their content (text, image descriptions, audio tags) extracted in the background, in small batches, so you can search by content. This machine has little RAM, so only one batch runs at a time.</p>
+   <div id="ix-stats" class="stats"></div>
+   <div class="row"><button class="p" type="button" id="ix-go">Resume</button><button class="s" type="button" id="ix-stop">Pause</button><button class="s" type="button" id="ix-retry">Retry failed</button><button class="s danger" type="button" id="ix-re">Re-extract everything…</button></div></div>
+  <div class="card"><h2>Console</h2><pre id="con" class="console"></pre></div>
+  <div class="card"><h2>Recent errors</h2><div id="errs" class="tbl"></div></div>
+  <div class="card"><h2>Skipped types</h2><p class="meta">No plugin extracts these extensions, so they're only searchable by name and metadata. You can assign a plugin under Plugins.</p><div id="skip-exts"></div></div>
+ </div>
+ <div data-set="llm" class="hide">
+  <div class="card"><h2>Model providers</h2><p class="meta">The agent, the image and code summary plugins, and tag suggestions all use providers from here. Any OpenAI Chat Completions–compatible API works; the Base URL must include <code>/v1</code>.</p>
+   <div id="provs"></div><div class="row"><button class="s" id="padd" type="button">Add provider</button><label class="ck">Default <select id="pdef"></select></label></div>
+   <h3>Who uses which provider</h3><div id="pusers" class="eg"></div></div>
+  <div class="card"><h2>Agent</h2>
+   <div class="grid-form"><label>Reasoning effort<select id="agent-reasoning"><option value="">Model default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label>
+   <label>Max output tokens<input id="agent-tokens" type="number" min="256" max="20000" value="3000"></label>
+   <label>Temperature (empty = not sent)<input id="agent-temperature" type="number" min="0" max="2" step="0.1" placeholder="default"></label></div>
+   <label>Extra request body (JSON)<textarea id="agent-extra" rows="3" placeholder="{}"></textarea></label></div>
+ </div>
+ <div data-set="plugins" class="hide">
+  <div id="pl"></div>
+  <div class="card"><h2>Extension → plugin</h2><p class="meta">The selected plugin handles that extension. “Don't extract” indexes only the name and metadata.</p>
+   <div id="em"></div><div class="row"><input id="newext" placeholder="New extension, e.g. .epub" aria-label="New extension"><button class="s" id="addext" type="button">Add</button></div></div>
+  <div class="card"><h2>Other</h2><div class="grid-form"><label>Extraction concurrency<input id="conc" type="number" min="1" max="8"></label></div>
+   <label>Exclude (one glob per line; applies inside whole-folder categories, e.g. node_modules)<textarea id="exclude" rows="5"></textarea></label>
+   <details><summary>Advanced: full config JSON</summary><textarea id="raw" rows="20" aria-label="Full config JSON"></textarea></details></div>
+ </div>
+ <div data-set="tokens" class="hide">
+  <div class="card"><h2>API Token</h2><p class="meta">For apps and scripts: send <code>Authorization: Bearer &lt;token&gt;</code>. A token can do everything a signed-in user can except change settings. It's shown only once.</p>
+   <div id="toks" class="tbl"></div><div class="row"><input id="tokname" placeholder="Name, e.g. iPhone"><button class="s" id="tokadd" type="button">Create</button></div><pre id="toknew" class="hide"></pre></div>
+ </div>
+ <div class="row sticky-act" id="cfg-bar"><button class="p" id="save" type="button">Save settings</button><span id="cmsg" class="meta"></span></div>
+</div></section>
 </div>
-<h3>插件</h3><div id="pl"></div>
-<div class="card"><h3 style="margin-top:0">后缀 → 插件</h3><p class="meta">选中的就是该后缀使用的插件；“不提取”只索引文件名等元数据。</p>
-<div id="em"></div><div class="row" style="margin-top:8px"><input id="newext" placeholder="新增后缀 如 .epub" size="14" aria-label="新增后缀"><button class="s" id="addext">添加</button></div></div>
-<div class="row" style="margin-bottom:16px;position:sticky;bottom:0;background:var(--bg);padding:8px 0"><button class="p" id="save">保存设置</button><span id="cmsg"></span></div></section>
-</main></div>
-<div id="dlg" class="hide" role="dialog" aria-modal="true" aria-labelledby="dt">
-<div class="card"><div class="row"><b id="dt" class="grow" style="word-break:break-all"></b><button class="s" id="dclose">关闭</button></div>
-<div class="row" id="dact" style="margin:8px 0"></div>
-<div class="tagedit"><div id="dtags"></div><div class="row"><input id="dtag-in" class="grow" placeholder="添加标签，如 人物/永雏塔菲（回车）" list="taglist" aria-label="添加标签"><button class="s" id="dtag-add" type="button">添加</button><button class="s" id="dtag-ai" type="button">AI 建议</button></div><div id="dsugg"></div></div>
-<details><summary>属性</summary><div id="dm" class="tbl"></div></details>
-<label for="db">索引内容（手动编辑后状态为 manual，扫描与提取不会覆盖；“立即索引”会恢复自动提取）</label>
-<pre id="dbv"></pre><datalist id="taglist"></datalist><textarea id="db" rows="14" class="hide"></textarea><p id="dmsg" class="meta" role="status"></p></div></div>
-<script src="/app.js"></script></body></html>
+<div id="drop" class="drop hide" aria-hidden="true"><div>Drop to upload to the Inbox</div></div>
+<div id="uploads" class="uploads hide" aria-live="polite"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<datalist id="taglist"></datalist>
+<div id="drawer" class="drawer hide" role="dialog" aria-modal="true" aria-labelledby="d-name">
+ <div class="drawer-in">
+  <div class="d-head"><h2 id="d-name" class="grow"></h2><button class="s icon" type="button" id="d-close" aria-label="Close">✕</button></div>
+  <div id="d-prev" class="d-prev"></div>
+  <div id="d-meta" class="meta"></div>
+  <div class="row" id="d-act"></div>
+  <div class="d-sec"><div class="d-sh">Tags</div><div id="d-tags"></div>
+   <form class="row" id="d-tagf"><input id="d-tag-in" class="grow" placeholder="Add a tag, e.g. Taffy/Stickers" list="taglist" aria-label="Add a tag"><button class="s" type="submit">Add</button><button class="s" type="button" id="d-ai">Suggest</button></form>
+   <div id="d-sugg"></div></div>
+  <div class="d-sec"><div class="row"><div class="d-sh grow">Indexed content</div><button class="s sm" type="button" id="d-edit">Edit</button><button class="s sm" type="button" id="d-idx">Re-extract</button></div>
+   <p class="meta">Edited content is marked manual and background extraction won't overwrite it. Re-extract switches back to automatic.</p>
+   <pre id="d-body" class="d-body"></pre><textarea id="d-bodyed" rows="12" class="hide" aria-label="Edit indexed content"></textarea>
+   <div class="row hide" id="d-edact"><button class="p" type="button" id="d-save">Save</button><button class="s" type="button" id="d-cancel">Cancel</button></div></div>
+  <details class="d-sec"><summary>Properties</summary><div id="d-props" class="tbl"></div></details>
+  <p id="d-msg" class="meta" role="status"></p>
+ </div></div>
+
+<div id="modal" class="modal hide" role="dialog" aria-modal="true" aria-labelledby="m-title">
+ <form class="card modal-in" id="m-form"><h2 id="m-title"></h2><div id="m-body"></div>
+  <p class="err" id="m-err" role="alert"></p>
+  <div class="row end"><button class="s" type="button" id="m-cancel">Cancel</button><button class="p" type="submit" id="m-ok">OK</button></div></form></div>
+
+<template id="rule-form"><input type="hidden" name="id">
+ <label>Name<input name="name" required></label>
+ <label>Search terms (same syntax as search; optional)<input name="query"></label>
+ <div class="grid-form"><label>Categories (comma separated)<input name="category" placeholder="Pictures"></label><label>Extensions<input name="ext" placeholder="jpg,png"></label>
+ <label>Match in<select name="field"><option value="all">Everything</option><option value="fast">Name and path</option><option value="name">File name</option><option value="content">Contents</option></select></label>
+ <label>Must have tags<input name="tag" list="taglist"></label><label>Exclude tags<input name="not_tag" list="taglist"></label><label>Path regex<input name="regex"></label></div>
+ <label>Tags to apply (one per line; placeholders: <span class="rph"></span>)<textarea name="tags" rows="3" placeholder="Artist/Jay Chou"></textarea></label>
+ <div class="row"><button class="s" type="button" data-rprev>Preview matches</button></div><div class="rprev tbl"></div></template>
+<script src="/app.js"></script><script src="/files.js"></script><script src="/agent.js"></script><script src="/manage.js"></script><script src="/settings.js"></script>
+</body></html>
