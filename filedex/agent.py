@@ -1,0 +1,405 @@
+"""Small read-only file-search agent using OpenAI-compatible chat completions."""
+import base64
+import collections
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from . import db
+
+
+TOOLS = [
+    {"type": "function", "function": {"name": "sql_query", "description":
+     "Run one read-only SQLite SELECT/WITH query against the index. Joins, FTS5 MATCH, "
+     "aggregates, subqueries, date/size filters and ORDER BY are supported. Include files.id "
+     "(or files.path) in file-finding queries so results appear in the found-files menu.",
+     "parameters": {"type": "object", "properties": {
+         "sql": {"type": "string", "description": "A read-only SQLite query"},
+         "max_rows": {"type": "integer", "description": "Returned rows, 1–200 (default 80)"}},
+         "required": ["sql"]}}},
+    {"type": "function", "function": {"name": "read_file", "description":
+     "Read an indexed file by files.id. Returns indexed/extracted text or a slice of the "
+     "disk file. For images, the actual resized image is also sent to the vision model.",
+     "parameters": {"type": "object", "properties": {
+         "id": {"type": "integer", "description": "files.id"},
+         "offset": {"type": "integer", "description": "Character offset for long text (default 0)"},
+         "max_chars": {"type": "integer", "description": "Characters, 1–16000 (default 12000)"}},
+         "required": ["id"]}}},
+]
+
+_sessions = {}
+_sessions_lock = threading.Lock()
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif"}
+
+
+class Session:
+    def __init__(self):
+        self.id = secrets.token_urlsafe(24)
+        self.created = time.time()
+        self.last_used = self.created
+        self.cancel = threading.Event()
+        self.files = []
+        self.file_set = set()
+        self.history = []  # completed user/assistant turns; tool output is rebuilt as needed
+        self.lock = threading.Lock()
+        self.run_lock = threading.Lock()
+
+    def add(self, ids):
+        with self.lock:
+            for fid in ids:
+                if fid not in self.file_set and len(self.files) < 5000:
+                    self.file_set.add(fid)
+                    self.files.append(fid)
+
+
+def new_session():
+    session = Session()
+    with _sessions_lock:
+        for key, old in list(_sessions.items()):
+            if time.time() - old.last_used > 3600:
+                del _sessions[key]
+        if len(_sessions) >= 100:
+            oldest = min(_sessions, key=lambda key: _sessions[key].created)
+            del _sessions[oldest]
+        _sessions[session.id] = session
+    return session
+
+
+def get_session(key):
+    with _sessions_lock:
+        session = _sessions.get(key)
+        if not session or time.time() - session.last_used > 3600:
+            raise ValueError("Agent 会话已过期")
+        session.last_used = time.time()
+    return session
+
+
+def clear_session(key):
+    with _sessions_lock:
+        session = _sessions.pop(key, None)
+    if session:
+        session.cancel.set()
+
+
+def file_rows(cfg, session, offset=0, limit=30, ids=None):
+    with session.lock:
+        found = session.files[:]
+        found_set = session.file_set.copy()
+    if ids is None:
+        chosen = found[offset:offset + limit]
+    else:
+        chosen = [fid for fid in ids if fid in found_set][:100]
+    if not chosen:
+        return {"rows": [], "total": len(found)}
+    con = db.connect(cfg["db_path"], readonly=True)
+    try:
+        rows = con.execute("SELECT id,path,name,ext,size,mtime,ctime,is_dir,plugin,status "
+                           "FROM files WHERE id IN (%s) AND is_dir=0" % ",".join("?" * len(chosen)), chosen).fetchall()
+    finally:
+        con.close()
+    by_id = {r["id"]: dict(r) for r in rows}
+    return {"rows": [by_id[fid] for fid in chosen if fid in by_id], "total": len(found)}
+
+
+def session_snapshot(cfg, session):
+    with session.lock:
+        history = session.history[:]
+        total = len(session.files)
+    refs = []
+    for message in history:
+        if message["role"] == "assistant":
+            refs.extend(int(x) for x in re.findall(r"\[\[file:(\d+)\]\]", message["content"]))
+    cards = file_rows(cfg, session, ids=list(dict.fromkeys(refs)))["rows"] if refs else []
+    return {"history": history, "cards": cards, "files_total": total}
+
+
+def _sql(cfg, session, args):
+    sql = str(args.get("sql", "")).strip()
+    if not re.match(r"^(SELECT|WITH|EXPLAIN)\b", sql, re.I):
+        raise ValueError("只允许 SELECT、WITH 或 EXPLAIN 查询")
+    if len(sql) > 20000:
+        raise ValueError("SQL 太长")
+    limit = max(1, min(int(args.get("max_rows", 80)), 200))
+    con = db.connect(cfg["db_path"], readonly=True)
+    deadline = time.monotonic() + 8
+    allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+    if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+        allowed.add(sqlite3.SQLITE_RECURSIVE)
+    # FTS5 internally reads PRAGMA data_version when its virtual table opens.
+    con.set_authorizer(lambda action, a, b, c, d: sqlite3.SQLITE_OK
+                       if action in allowed or (action == sqlite3.SQLITE_PRAGMA and a == "data_version")
+                       else sqlite3.SQLITE_DENY)
+    con.set_progress_handler(lambda: 1 if session.cancel.is_set() or time.monotonic() > deadline else 0, 1000)
+    try:
+        cur = con.execute(sql)
+        names = [c[0] for c in cur.description or []]
+        if not names:
+            raise ValueError("查询没有返回列")
+        raw = cur.fetchmany(limit + 1)
+        truncated = len(raw) > limit
+        raw = raw[:limit]
+        ids = []
+        for row in raw:
+            for i, name in enumerate(names):
+                if name.lower() in ("id", "file_id") and isinstance(row[i], int):
+                    match = con.execute("SELECT id FROM files WHERE id=? AND is_dir=0", (row[i],)).fetchone()
+                    if match:
+                        ids.append(match[0])
+                elif name.lower() in ("path", "file_path") and isinstance(row[i], str):
+                    match = con.execute("SELECT id FROM files WHERE path=? AND is_dir=0", (row[i],)).fetchone()
+                    if match:
+                        ids.append(match[0])
+        session.add(ids)
+        def cell(v):
+            if isinstance(v, bytes):
+                return f"<binary {len(v)} bytes>"
+            return v[:1200] + ("… [截断]" if len(v) > 1200 else "") if isinstance(v, str) else v
+        shown, chars = [], 0
+        for r in raw:
+            item = [cell(v) for v in r]
+            cost = len(json.dumps(item, ensure_ascii=False, default=str))
+            if shown and chars + cost > 35000:
+                break
+            shown.append(item)
+            chars += cost
+        more = truncated or len(shown) < len(raw)
+        result = {"columns": names, "rows": shown, "returned": len(shown),
+                  "more_rows": more, "found_files_total": len(session.files)}
+        return result, f"返回 {len(shown)} 行，累计找到 {len(session.files)} 个文件" + ("；还有更多行" if more else "")
+    finally:
+        con.close()
+
+
+def _image_data(path):
+    from PIL import Image, ImageOps
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    with Image.open(path) as img:
+        if img.width * img.height > 100_000_000:
+            raise ValueError("图片过大")
+        img.draft("RGB", (1024, 1024))
+        img = ImageOps.exif_transpose(img)
+        img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.convert("RGB").save(out, "JPEG", quality=75)
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def _read(cfg, session, args, resolve):
+    fid = int(args["id"])
+    offset = max(0, int(args.get("offset", 0)))
+    length = max(1, min(int(args.get("max_chars", 12000)), 16000))
+    con = db.connect(cfg["db_path"], readonly=True)
+    try:
+        row = con.execute("SELECT f.id,f.path,f.name,f.ext,f.size,fts.body FROM files f "
+                          "LEFT JOIN fts ON fts.rowid=f.id WHERE f.id=? AND f.is_dir=0", (fid,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        raise ValueError("文件未索引")
+    path = resolve(row["path"])
+    session.add([fid])
+    body = row["body"] or ""
+    source = "索引内容"
+    disk_bytes = None
+    if not body and row["ext"].lower() not in IMAGE_EXTS and os.path.isfile(path):
+        disk_bytes = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(min(offset, disk_bytes))
+            data = f.read(length * 4 + 4)
+        decoded = data.decode("utf-8", "replace")
+        if b"\0" in data or (decoded and decoded.count("\ufffd") / len(decoded) > 0.05):
+            source = "磁盘文件（二进制预览）"
+            body = ""
+        else:
+            source = "磁盘文件（UTF-8；offset 为字节）"
+            body = decoded
+    text = body[:length] if disk_bytes is not None else body[offset:offset + length]
+    result = {"id": fid, "path": path, "source": source, "offset": offset,
+              "total_chars": None if disk_bytes is not None else len(body), "text": text,
+              "has_more": offset + len(data) < disk_bytes if disk_bytes is not None else offset + length < len(body)}
+    if disk_bytes is not None:
+        result["total_bytes"] = disk_bytes
+        if source == "磁盘文件（二进制预览）":
+            result["binary_preview_hex"] = data[:256].hex(" ")
+    image = None
+    if row["ext"].lower() in IMAGE_EXTS and os.path.isfile(path):
+        try:
+            image = _image_data(path)
+            result["image_attached"] = True
+        except Exception as e:
+            result["image_error"] = f"{type(e).__name__}: {e}"
+    summary = (f"读取 {row['name']}：二进制前 256 字节" if result.get("binary_preview_hex")
+               else f"读取 {row['name']}：{len(text)} 字")
+    return result, summary + ("，附带图片" if image else ""), image
+
+
+def _completion(cfg, messages, emit, session, tool_choice="auto"):
+    settings = cfg["agent"]
+    url = settings["base_url"].rstrip("/") + "/chat/completions"
+    payload = {"model": settings["model"], "messages": messages, "stream": True,
+               "tools": TOOLS, "tool_choice": tool_choice}
+    token_field = settings.get("token_limit_param") or "max_tokens"
+    if token_field not in ("max_tokens", "max_completion_tokens"):
+        raise ValueError("输出上限字段无效")
+    payload[token_field] = max(256, min(int(settings.get("max_output_tokens") or 3000), 20000))
+    effort = settings.get("reasoning_effort") or ""
+    if effort:
+        if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            raise ValueError("推理强度无效")
+        payload["reasoning_effort"] = effort
+    temp = settings.get("temperature")
+    if temp is not None and temp != "":
+        temp = float(temp)
+        if not 0 <= temp <= 2:
+            raise ValueError("temperature 须在 0–2 之间")
+        payload["temperature"] = temp
+    extra = settings.get("extra_body") or {}
+    if not isinstance(extra, dict):
+        raise ValueError("额外请求参数必须是 JSON 对象")
+    reserved = {"model", "messages", "tools", "tool_choice", "stream"}
+    if reserved.intersection(extra):
+        raise ValueError("额外请求参数不能覆盖 model/messages/tools/tool_choice/stream")
+    payload.update(extra)
+    req = urllib.request.Request(url, json.dumps(payload, ensure_ascii=False).encode(), {
+        "Content-Type": "application/json", "Accept": "text/event-stream",
+        "Authorization": "Bearer " + settings["api_key"]})
+    try:
+        response = urllib.request.urlopen(req, timeout=120)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"模型 API HTTP {e.code}: {e.read(500).decode('utf-8', 'replace')}") from e
+    content = []
+    calls = collections.OrderedDict()
+    with response:
+        for line in response:
+            if session.cancel.is_set():
+                raise InterruptedError("已取消")
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            chunk = json.loads(data)
+            if chunk.get("error"):
+                raise RuntimeError(str(chunk["error"]))
+            for choice in chunk.get("choices", []):
+                delta = choice.get("delta") or {}
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning_text") or delta.get("reasoning") or delta.get("thinking")
+                if isinstance(reasoning, dict):
+                    reasoning = reasoning.get("text")
+                if isinstance(reasoning, str) and reasoning:
+                    emit({"type": "reasoning", "text": reasoning})
+                for detail in delta.get("reasoning_details") or []:
+                    if isinstance(detail, dict) and isinstance(detail.get("text"), str):
+                        emit({"type": "reasoning", "text": detail["text"]})
+                part = delta.get("content")
+                if isinstance(part, str) and part:
+                    content.append(part)
+                    emit({"type": "token", "text": part})
+                elif isinstance(part, list):
+                    for item in part:
+                        if item.get("type") == "text":
+                            t = item.get("text", "")
+                            content.append(t)
+                            emit({"type": "token", "text": t})
+                        elif item.get("type") in ("reasoning", "thinking") and isinstance(item.get("text"), str):
+                            emit({"type": "reasoning", "text": item["text"]})
+                for tc in delta.get("tool_calls") or []:
+                    index = tc.get("index", 0)
+                    call = calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    call["id"] += tc.get("id") or ""
+                    fn = tc.get("function") or {}
+                    call["function"]["name"] += fn.get("name") or ""
+                    call["function"]["arguments"] += fn.get("arguments") or ""
+    return "".join(content), list(calls.values())
+
+
+def run(question, cfg, session, emit, resolve):
+    settings = cfg.get("agent", {})
+    if not all(settings.get(k) for k in ("base_url", "api_key", "model")):
+        raise ValueError("请先在设置中填写 Agent 的 Base URL、API Key 和模型")
+    roots = "\n".join("- " + r for r in cfg["roots"])
+    with session.lock:
+        recent_files = session.files[-50:]
+        history = session.history[-20:]
+    previous = file_rows(cfg, session, ids=recent_files)["rows"] if recent_files else []
+    previous_text = ("\n本次对话之前已找到的文件（ID 路径，可再次查询或 read_file）：\n" +
+                     "\n".join(f"{r['id']} {r['path']}" for r in previous)) if previous else ""
+    system = ("你是 filedex 文件搜索 Agent。用户要你在本机索引中找文件并回答。\n"
+              "已索引目录：\n" + roots + "\n"
+              "SQLite 表：files(id,path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,error,indexed_at,seen)；"
+              "fts 是 FTS5 trigram 表，rowid=files.id，字段 name,path,body。"
+              "每个文件的文件名和路径在 files.name/files.path，也在 fts.name/fts.path；"
+              "提取的索引内容在 fts.body。找文件时必须同时考虑文件名、路径和内容，不能只查 body。"
+              "可先用 SELECT f.id,f.path,f.name FROM files f LEFT JOIN fts ON fts.rowid=f.id "
+              "WHERE f.is_dir=0 AND (f.name LIKE '%关键词%' OR f.path LIKE '%关键词%' OR fts.body LIKE '%关键词%')；"
+              "SQL 支持 JOIN、FTS5 MATCH、LIKE、聚合、排序、子查询，以及 size 字节数和 mtime Unix 秒数筛选。"
+              "短于 3 字符的词用 LIKE；多词可组合 AND/OR，必要时换同义词并检查不同扩展名。"
+              "若用 FTS5，示例：SELECT f.id,f.path FROM fts JOIN files f ON f.id=fts.rowid "
+              "WHERE fts MATCH '关键词' AND f.is_dir=0。"
+              "索引内容可能为空或过时；必要时用 read_file 阅读原文件或图片。"
+              "SQL 只能查询，单次最多返回 200 行；更多结果请用 LIMIT/OFFSET 翻页。"
+              "找文件的 SQL 必须返回 files.id AS id 或 files.path AS path，以便列入“找到的文件”。"
+              "这是连续对话，理解本轮问题时要结合前面的用户问题、回答和已找到的文件。"
+              "允许多轮工具调用，先搜索和核实，再回答。不得声称未核实的内容。"
+              "最终回答使用 Markdown。要展示一个搜索结果卡片，在独立一行写 [[file:文件ID]]，"
+              "可多次使用。只能引用本次会话工具查找到的文件 ID；不要把这种标记放进代码块。"
+              "给出简明结论，并说明关键筛选依据。" + previous_text)
+    messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": question}]
+    for turn in range(13):
+        if session.cancel.is_set():
+            raise InterruptedError("已取消")
+        emit({"type": "stage", "text": f"模型思考 · 第 {turn + 1} 轮"})
+        answer, calls = _completion(cfg, messages, emit, session, "none" if turn == 12 else "auto")
+        if not calls:
+            if not answer.strip():
+                raise RuntimeError("模型没有返回内容")
+            refs = list(dict.fromkeys(int(x) for x in re.findall(r"\[\[file:(\d+)\]\]", answer)))
+            cards = file_rows(cfg, session, ids=refs)["rows"]
+            with session.lock:
+                session.history.extend([{"role": "user", "content": question},
+                                        {"role": "assistant", "content": answer}])
+                session.history = session.history[-40:]
+            emit({"type": "done", "answer": answer, "cards": cards, "files_total": len(session.files)})
+            return
+        messages.append({"role": "assistant", "content": answer or None, "tool_calls": calls})
+        images = []
+        for call in calls:
+            name = call["function"]["name"]
+            raw = call["function"]["arguments"]
+            try:
+                args = json.loads(raw or "{}")
+                emit({"type": "tool_start", "name": name, "args": args})
+                if name == "sql_query":
+                    result, summary = _sql(cfg, session, args)
+                    image = None
+                elif name == "read_file":
+                    result, summary, image = _read(cfg, session, args, resolve)
+                else:
+                    raise ValueError("未知工具")
+                tool_text = json.dumps(result, ensure_ascii=False, default=str)
+                emit({"type": "tool_result", "name": name, "summary": summary,
+                      "files_total": len(session.files), "sample": result.get("rows", [])[:3] if name == "sql_query" else []})
+            except Exception as e:
+                tool_text = json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False)
+                image = None
+                emit({"type": "tool_result", "name": name, "summary": tool_text, "error": True})
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_text})
+            if image:
+                images.append({"type": "text", "text": f"工具 read_file 返回的文件 {args['id']} 的实际图片："})
+                images.append({"type": "image_url", "image_url": {"url": image}})
+        if images:
+            messages.append({"role": "user", "content": images})
+        if turn == 11:
+            messages.append({"role": "user", "content": "工具调用次数已用完，请基于现有结果直接回答。"})

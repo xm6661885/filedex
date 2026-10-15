@@ -17,6 +17,7 @@ class Indexer:
     def __init__(self, cfg, log=None):
         self.cfg = cfg
         self.log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+        self.trace = None  # optional per-file callback (web console)
         self.stop = threading.Event()
         self.plugins, self.ext_map = plugins.discover(cfg)
         self.excl = cfg.get("exclude", [])
@@ -92,7 +93,8 @@ class Indexer:
                     "INSERT INTO files(path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,seen)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT(path) DO UPDATE SET seen=excluded.seen,"
-                    "  status=CASE WHEN files.size!=excluded.size OR files.mtime!=excluded.mtime"
+                    "  status=CASE WHEN files.status='manual' THEN 'manual'"
+                    "   WHEN files.size!=excluded.size OR files.mtime!=excluded.mtime"
                     "   OR coalesce(files.plugin,'')!=coalesce(excluded.plugin,'')"
                     "   THEN excluded.status ELSE files.status END,"
                     "  size=excluded.size, mtime=excluded.mtime, ctime=excluded.ctime,"
@@ -149,9 +151,15 @@ class Indexer:
             cap = self.cfg.get("max_content_chars") or 0
             if txt and cap and len(txt) > cap:
                 txt = txt[:cap]
+            if self.trace:
+                pv = " ".join((txt or "").split())[:160]
+                self.trace(f"[{pname}] {path} ({len(txt or '')} chars) {pv}")
             return fid, "done", txt or "", None
         except Exception as e:  # plugin failure must not kill the run
-            return fid, "error", "", f"{type(e).__name__}: {e}"[:500]
+            err = f"{type(e).__name__}: {e}"[:500]
+            if self.trace:
+                self.trace(f"[{pname}] {path} ERROR {err}")
+            return fid, "error", "", err
 
     def extract(self, con, limit=None, retry_errors=False):
         db.set_meta(con, "scan_state", "extracting"); con.commit()
@@ -174,15 +182,20 @@ class Indexer:
         t0 = time.time()
         last_id = 0
         results = []
+        last_commit = [time.time()]
 
         def commit():
+            last_commit[0] = time.time()
             for fid, st, body, err in results:
-                con.execute("UPDATE files SET status=?, error=?, indexed_at=? WHERE id=?",
+                # a user may have edited the row manually while it was being extracted
+                con.execute("UPDATE fts SET body=? WHERE rowid=? AND "
+                            "(SELECT status FROM files WHERE id=?)!='manual'", (body, fid, fid))
+                con.execute("UPDATE files SET status=?, error=?, indexed_at=? WHERE id=? AND status!='manual'",
                             (st, err, time.time(), fid))
-                con.execute("UPDATE fts SET body=? WHERE rowid=?", (body, fid))
             con.commit(); results.clear()
 
-        with ThreadPoolExecutor(workers) as ex:
+        ex = ThreadPoolExecutor(workers)
+        try:
             inflight = set()
             exhausted = False
             while not self.stop.is_set():
@@ -210,16 +223,74 @@ class Indexer:
                     if done % 500 == 0:
                         rate = done / max(time.time() - t0, 1e-6)
                         self.log(f"extract: {done} done ({errors} errors, {rate:.1f}/s)")
-                if len(results) >= bs:
+                # also commit on a timer so status/search see progress when extraction is slow
+                if len(results) >= bs or (results and time.time() - last_commit[0] >= 5):
                     commit()
-            for f in inflight:  # drain on stop
-                f.cancel()
-            for f in [f for f in inflight if f.done() and not f.cancelled()]:
-                results.append(f.result())
+        finally:
+            # stop: queued work is cancelled; in-flight results are dropped (rows stay 'pending').
+            # The web UI runs the indexer as a child process and kills it for an instant stop.
+            ex.shutdown(wait=False, cancel_futures=True)
         commit()
         db.set_meta(con, "scan_state", "interrupted" if self.stop.is_set() else "idle")
         con.commit()
         return {"extracted": done, "errors": errors, "skipped_plugins": bad}
+
+    # ---------- single file (web "index now")
+    def in_scope(self, path):
+        """True if path is inside a configured root and not excluded."""
+        path = os.path.abspath(path)
+        for root in self.cfg["roots"]:
+            r = os.path.abspath(root).rstrip("/") or "/"
+            if path == r or path.startswith(r.rstrip("/") + "/"):
+                rel = path[len(r):].strip("/")
+                cur = r
+                for part in rel.split("/") if rel else []:
+                    cur = os.path.join(cur, part)
+                    if self._excluded(cur, part):
+                        return False
+                return True
+        return False
+
+    def index_one(self, path):
+        """Re-scan + re-extract one file now (clears a manual edit). Caller holds the lock."""
+        path = os.path.abspath(path)
+        if not self.in_scope(path):
+            raise ValueError("不在索引目录内或被排除")
+        st = os.stat(path, follow_symlinks=self.cfg.get("follow_symlinks", False))
+        if not os.path.isfile(path):
+            raise ValueError("不是普通文件")
+        name = os.path.basename(path); ext = self._ext(name)
+        pl = self.ext_map.get(ext); pname = pl.name if pl else None
+        con = db.connect(self.cfg["db_path"])
+        try:
+            gen = db.live_generation(con)
+            fid = con.execute(
+                "INSERT INTO files(path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,seen)"
+                " VALUES(?,?,?,?,?,?,?,0,?,?,?) ON CONFLICT(path) DO UPDATE SET"
+                " size=excluded.size, mtime=excluded.mtime, ctime=excluded.ctime, plugin=excluded.plugin,"
+                " status=excluded.status, error=NULL, seen=excluded.seen RETURNING id",
+                (path, os.path.dirname(path), name, ext, st.st_size, st.st_mtime, st.st_ctime,
+                 pname, "pending" if pname else "skip", gen)).fetchone()[0]
+            con.execute("DELETE FROM fts WHERE rowid=?", (fid,))
+            con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,'')", (fid, name, path))
+            con.commit()
+            if not pname:
+                con.execute("UPDATE files SET indexed_at=? WHERE id=?", (time.time(), fid)); con.commit()
+                return {"id": fid, "status": "skip"}
+            msg = self.plugins[pname].check() if self.plugins[pname].enabled else "plugin disabled"
+            if msg:
+                raise RuntimeError(f"plugin {pname} unavailable: {msg}")
+        finally:
+            con.close()
+        fid, stt, body, err = self._do(fid, path, pname)  # may be slow (LLM); no db held open
+        con = db.connect(self.cfg["db_path"])
+        try:
+            con.execute("UPDATE fts SET body=? WHERE rowid=?", (body, fid))
+            con.execute("UPDATE files SET status=?, error=?, indexed_at=? WHERE id=?", (stt, err, time.time(), fid))
+            con.commit()
+        finally:
+            con.close()
+        return {"id": fid, "status": stt, "error": err}
 
     def run(self, scan=True, extract=True, limit=None, retry_errors=False):
         con = db.connect(self.cfg["db_path"])

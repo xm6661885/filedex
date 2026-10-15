@@ -39,7 +39,6 @@
   ],
   "max_concurrency": 2,
   "options": {
-    "config_from": "~/.config/llm-cli/config.json",
     "base_url": "",
     "api_key": "",
     "model": "",
@@ -49,5 +48,8 @@
     "timeout": 120,
     "retries": 3,
     "prompt": "用中文概括下面这个文件（路径：{path}）：用途、主要功能/函数/类、关键依赖与配置项。150字以内，只输出概括。\n\n{content}"
-  }
+  },
+  "secrets": [
+    "api_key"
+  ]
 }

@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/xm666/filedex
+Environment=PATH=/home/xm666/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/home/xm666/filedex/.venv/bin/python -m filedex.cli serve
 Restart=on-failure
 RestartSec=5

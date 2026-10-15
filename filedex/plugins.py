@@ -3,7 +3,8 @@
 Each plugin is a folder containing:
   plugin.json  {"name", "description", "extensions": [".txt", ...],
                 "options": {...defaults}, "max_concurrency": N (optional),
-                "priority": int (optional, higher wins when not set in ext_map)}
+                "priority": int (optional, higher wins when not set in ext_map),
+                "secrets": ["api_key", ...] (optional, option keys masked in UI/CLI)}
   main.py      def extract(path: str, options: dict) -> str | None
                (optional) def check(options) -> str | None   # error message if unusable
 Return value is the text to index (None/"" = nothing). Raise to mark an error.
@@ -20,6 +21,7 @@ class Plugin:
         self.extensions = [e.lower() for e in self.manifest.get("extensions", [])]
         self.priority = int(self.manifest.get("priority", 0))
         self.default_options = self.manifest.get("options", {})
+        self.secrets = list(self.manifest.get("secrets", []))
         self.options = dict(self.default_options)
         self.enabled = True
         self._mod = None
@@ -77,3 +79,8 @@ def discover(cfg):
         elif name in found and found[name].enabled:
             ext_map[e] = found[name]
     return found, ext_map
+
+
+def secret_keys(cfg):
+    """{plugin_name: [option keys declared secret]} for masking."""
+    return {n: p.secrets for n, p in discover(cfg)[0].items() if p.secrets}

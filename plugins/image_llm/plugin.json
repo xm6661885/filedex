@@ -15,7 +15,6 @@
     ".avif"
   ],
   "options": {
-    "config_from": "~/.config/llm-cli/config.json",
     "base_url": "",
     "api_key": "",
     "model": "",
@@ -26,5 +25,8 @@
     "retries": 3,
     "prompt": "用中文简洁描述这张图片：主体、场景、可见文字（原样转写）、显著物体与颜色。只输出描述，不超过200字。"
   },
-  "max_concurrency": 2
+  "max_concurrency": 2,
+  "secrets": [
+    "api_key"
+  ]
 }

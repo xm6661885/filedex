@@ -54,32 +54,64 @@ def human(n):
         n /= 1024
 
 
-def cmd_search(a, cfg):
+def filters(a):
+    hc = {"yes": True, "no": False}.get(a.content)
+    return dict(ext=a.ext, not_ext=a.not_ext, under=a.under, exclude=a.exclude,
+                min_size=parse_size(a.min_size), max_size=parse_size(a.max_size),
+                after=parse_time(a.after), before=parse_time(a.before),
+                field="fast" if a.fast else a.field, plugin=a.plugin, status=a.status,
+                include_dirs=a.dirs, dirs_only=a.dirs_only, regex=a.regex, has_content=hc)
+
+
+def open_db(cfg):
     if not os.path.exists(cfg["db_path"]):
         raise SystemExit("index not built yet: run `filedex index`")
-    con = db.connect(cfg["db_path"], readonly=True)
-    rows = db.search(con, " ".join(a.query), ext=a.ext, under=a.under,
-                     min_size=parse_size(a.min_size), max_size=parse_size(a.max_size),
-                     after=parse_time(a.after), before=parse_time(a.before),
-                     field=a.field, plugin=a.plugin, include_dirs=a.dirs,
-                     limit=a.limit, offset=a.offset, sort=a.sort)
-    if a.json:
-        for r in rows:
-            r["mtime_iso"] = datetime.datetime.fromtimestamp(r["mtime"]).isoformat(timespec="seconds")
-        print(json.dumps(rows, ensure_ascii=False, indent=None if a.paths else 1))
+    return db.connect(cfg["db_path"], readonly=True)
+
+
+def cmd_search(a, cfg):
+    con = open_db(cfg)
+    if a.count:
+        _, total = db.search(con, " ".join(a.query), limit=0, count_cap=10 ** 9, **filters(a))
+        print(total); return
+    rows = db.search(con, " ".join(a.query), limit=a.limit, offset=a.offset, sort=a.sort,
+                     snippet_len=a.snippet_len, **filters(a))
+    for r in rows:
+        r["mtime_iso"] = datetime.datetime.fromtimestamp(r["mtime"]).isoformat(timespec="seconds")
+    if a.json or a.jsonl:
+        if a.fields:
+            keep = a.fields.split(",")
+            rows = [{k: r.get(k) for k in keep} for r in rows]
+        if a.jsonl:
+            for r in rows:
+                print(json.dumps(r, ensure_ascii=False))
+        else:
+            print(json.dumps(rows, ensure_ascii=False, indent=None if a.paths else 1))
         return
     if a.paths:
         for r in rows:
-            print(r["path"])
+            print(r["path"], end="\0" if a.null else "\n")
         return
     for r in rows:
         t = datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d %H:%M")
-        print(f"{r['path']}  [{human(r['size'])}, {t}]")
+        extra = f", {r['plugin']}" if a.verbose and r.get("plugin") else ""
+        print(f"{r['path']}{'/' if r['is_dir'] else ''}  [{human(r['size'])}, {t}{extra}]")
         if r.get("snip") and not a.no_snippet:
             s = " ".join(r["snip"].split())
             if s.strip("…[] "):
                 print(f"    {s}")
     if not rows:
+        print("(no results)", file=sys.stderr)
+
+
+def cmd_facet(a, cfg):
+    con = open_db(cfg)
+    res = db.facets(con, " ".join(a.query), by=a.by, limit=a.limit, depth=a.depth, **filters(a))
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, indent=1)); return
+    for r in res:
+        print(f"{r['count']:>8}  {human(r['size']):>7}  {r['key'] or '(none)'}")
+    if not res:
         print("(no results)", file=sys.stderr)
 
 
@@ -93,7 +125,8 @@ def cmd_show(a, cfg):
     d = dict(r)
     body = d.pop("body") or ""
     if a.json:
-        d["body"] = body
+        d["body"] = body if a.full else body[a.start:a.start + a.max_chars]
+        d["body_chars"] = len(body)
         print(json.dumps(d, ensure_ascii=False, indent=1)); return
     for k in ("path", "size", "mtime", "plugin", "status", "error", "indexed_at"):
         v = d[k]
@@ -103,7 +136,21 @@ def cmd_show(a, cfg):
             v = f"{v} ({human(v)})"
         print(f"{k:11}: {v}")
     print("-" * 40)
-    print(body[: a.max_chars] + ("\n…(truncated)" if len(body) > a.max_chars else ""))
+    if a.grep:
+        terms = [t.lower() for t in db.parse_terms(a.grep)]
+        lines = body.splitlines()
+        hit = [i for i, l in enumerate(lines) if any(t in l.lower() for t in terms)]
+        shown, last = set(), -2
+        for i in hit:
+            for j in range(max(0, i - a.context), min(len(lines), i + a.context + 1)):
+                if j in shown: continue
+                if j > last + 1 and last >= 0: print("--")
+                print(f"{j + 1}{':' if j == i or j in hit else '-'} {lines[j]}"); shown.add(j); last = j
+        if not hit: print("(no matching lines)", file=sys.stderr)
+        return
+    body = body[a.start:]
+    n = len(body) if a.full else a.max_chars
+    print(body[:n] + (f"\n…(truncated, {len(body)} chars; use --start {a.start + n} or --full)" if len(body) > n else ""))
 
 
 def cmd_index(a, cfg):
@@ -118,7 +165,9 @@ def cmd_index(a, cfg):
     if fd is None:
         raise SystemExit("another indexer is running (the daemon?). Use --wait, or "
                          "`systemctl --user restart filedex` / web UI to trigger a rescan.")
-    ix = Indexer(cfg)
+    ix = Indexer(cfg, log=lambda m: print(m, flush=True)) if a.trace else Indexer(cfg)
+    if a.trace:  # per-file lines on stdout (web console reads them)
+        ix.trace = lambda m: print(m, flush=True)
     signal.signal(signal.SIGINT, lambda *_: ix.stop.set())
     signal.signal(signal.SIGTERM, lambda *_: ix.stop.set())
     s = ix.run(scan=not a.extract_only, extract=not a.scan_only, limit=a.limit,
@@ -171,9 +220,11 @@ def cmd_config(a, cfg):
         print(config.CONFIG_PATH)
     elif a.action == "show":
         c = json.loads(json.dumps(cfg))
-        for p in c.get("plugins", {}).values():
-            if p.get("api_key"):
-                p["api_key"] = "***"
+        for name, keys in plugins.secret_keys(cfg).items():
+            p = c.get("plugins", {}).get(name, {})
+            for k in keys:
+                if p.get(k):
+                    p[k] = "***"
         c["web"]["password"] = "***"; c["web"]["secret"] = "***"
         print(json.dumps(c, ensure_ascii=False, indent=1))
 
@@ -187,27 +238,56 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="filedex", description="Local file index & search (SQLite FTS5 trigram).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    def add_filters(s):
+        s.add_argument("query", nargs="*", help='terms ANDed, case-insensitive substrings; -term excludes; '
+                       'a|b either; "quote" keeps spaces/literal')
+        s.add_argument("-e", "--ext", action="append", help="extension filter, repeatable (pdf, .md; '' = no ext)")
+        s.add_argument("-E", "--not-ext", action="append", help="exclude extension, repeatable")
+        s.add_argument("-u", "--under", action="append", help="only paths under this dir, repeatable (OR)")
+        s.add_argument("-x", "--exclude", action="append", help="exclude paths containing substring, repeatable")
+        s.add_argument("-f", "--field", choices=["all", "name", "path", "content", "fast"], default="all")
+        s.add_argument("-F", "--fast", action="store_true", help="fast mode: match name+path only, skip content")
+        s.add_argument("--min-size"); s.add_argument("--max-size")
+        s.add_argument("--after", help="mtime >= (2026-01-01 | 7d | 12h)")
+        s.add_argument("--before", help="mtime <")
+        s.add_argument("--plugin", action="append", help="extractor plugin, repeatable")
+        s.add_argument("--status", action="append", choices=["pending", "done", "error", "skip", "manual"])
+        s.add_argument("--content", choices=["yes", "no"], help="only files with/without extracted text")
+        s.add_argument("--regex", help="Python regex (case-insensitive) on full path, applied after other filters")
+        s.add_argument("--dirs", action="store_true", help="include directories")
+        s.add_argument("--dirs-only", action="store_true", help="directories only")
+
     s = sub.add_parser("search", aliases=["s"], help="search the index")
-    s.add_argument("query", nargs="*", help='terms are ANDed literal substrings (case-insensitive); "quote" to keep spaces')
-    s.add_argument("-e", "--ext", action="append", help="extension filter, repeatable (pdf, .md)")
-    s.add_argument("-u", "--under", help="only paths under this directory")
-    s.add_argument("-f", "--field", choices=["all", "name", "path", "content"], default="all")
-    s.add_argument("--min-size"); s.add_argument("--max-size")
-    s.add_argument("--after", help="mtime >= (2026-01-01 | 7d | 12h)")
-    s.add_argument("--before", help="mtime <")
-    s.add_argument("--plugin")
-    s.add_argument("--dirs", action="store_true", help="include directories")
-    s.add_argument("--sort", choices=["rank", "mtime", "size", "name"], default="rank")
+    add_filters(s)
+    s.add_argument("--sort", choices=list(db.SORTS), default="rank")
     s.add_argument("-n", "--limit", type=int, default=20)
     s.add_argument("--offset", type=int, default=0)
+    s.add_argument("-c", "--count", action="store_true", help="print match count only")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--jsonl", action="store_true", help="one JSON object per line")
+    s.add_argument("--fields", help="with --json/--jsonl: comma list, e.g. path,size,mtime_iso,snip")
     s.add_argument("-l", "--paths", action="store_true", help="paths only")
+    s.add_argument("-0", "--null", action="store_true", help="with -l: NUL-separated (xargs -0)")
+    s.add_argument("-v", "--verbose", action="store_true", help="show plugin")
+    s.add_argument("--snippet-len", type=int, default=24, help="snippet size in tokens")
     s.add_argument("--no-snippet", action="store_true")
     s.set_defaults(fn=cmd_search)
+
+    s = sub.add_parser("facet", aliases=["agg"], help="aggregate matches by ext/dir/plugin/status/year/month")
+    add_filters(s)
+    s.add_argument("-b", "--by", choices=list(db.FACETS), default="ext")
+    s.add_argument("--depth", type=int, help="with --by dir: group by first N path components")
+    s.add_argument("-n", "--limit", type=int, default=30)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_facet)
 
     s = sub.add_parser("show", help="show indexed metadata + content of one file")
     s.add_argument("path"); s.add_argument("--json", action="store_true")
     s.add_argument("--max-chars", type=int, default=4000)
+    s.add_argument("--start", type=int, default=0, help="content char offset (paging)")
+    s.add_argument("--full", action="store_true", help="whole content, no truncation")
+    s.add_argument("-g", "--grep", help="print only content lines containing these terms (like grep -n)")
+    s.add_argument("-C", "--context", type=int, default=0, help="context lines with --grep")
     s.set_defaults(fn=cmd_show)
 
     s = sub.add_parser("index", help="scan roots and extract content (incremental, resumable)")
@@ -218,6 +298,7 @@ def main(argv=None):
     s.add_argument("--root", action="append", help="override roots for this run")
     s.add_argument("--yes-partial", action="store_true")
     s.add_argument("--wait", action="store_true", help="wait for a running indexer instead of failing")
+    s.add_argument("--trace", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_index)
 
     sub.add_parser("status", help="index statistics").set_defaults(fn=cmd_status)

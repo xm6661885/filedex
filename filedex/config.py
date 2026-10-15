@@ -32,6 +32,10 @@ DEFAULT = {
         "text_llm": {"enabled": True},
         "image_llm": {"enabled": True},
     },
+    # Base URL includes /v1 for OpenAI-compatible APIs; /chat/completions is appended.
+    "agent": {"base_url": "", "api_key": "", "model": "",
+              "reasoning_effort": "", "max_output_tokens": 3000,
+              "token_limit_param": "max_tokens", "temperature": None, "extra_body": {}},
     "web": {"host": "::", "port": 8768, "password": "070827", "secret": ""},
 }
 
