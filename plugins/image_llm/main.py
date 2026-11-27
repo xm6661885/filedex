@@ -53,7 +53,16 @@ def _ask(options, jpeg):
     return llm.chat(options["llm"], [{"role": "user", "content": [
         {"type": "text", "text": options["prompt"]},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
-    ]}])
+    ]}], max_tokens=int(options.get("max_output_tokens") or 2000))
+
+
+META = ("size:", "Make:", "Model:", "DateTime:")
+
+
+def incomplete(body, options):
+    """Rows stored before empty replies became errors: only the EXIF lines, no description."""
+    lines = [l for l in (body or "").splitlines() if l.strip()]
+    return bool(lines) and all(l.startswith(META) for l in lines)
 
 
 def extract(path, options):

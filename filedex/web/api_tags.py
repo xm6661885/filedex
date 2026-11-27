@@ -9,9 +9,9 @@ def _ids(req):
         ids = [req.b("id")]
     ids = [int(i) for i in util.as_list(ids)]
     if not ids:
-        raise ValueError("需要 ids")
+        raise ValueError("ids is required")
     if len(ids) > 20000:
-        raise ValueError("一次最多 20000 个文件")
+        raise ValueError("At most 20000 files at once")
     return ids
 
 
@@ -30,29 +30,60 @@ def tree(req):
         con.close()
 
 
-@route("GET", "/api/tags")
+def _visible_tag(name, scope):
+    """A limited key sees tags inside its allow list (all if empty) and outside its deny list."""
+    under = lambda xs: any(name.lower() == x.lower() or name.lower().startswith(x.lower() + "/") for x in xs)
+    return (not scope[0] or under(scope[0])) and not under(scope[1])
+
+
+@route("GET", "/api/tags", scoped=True)
 def listing(req):
     con = ro()
     try:
-        return tags.listing(con, req.q("prefix", ""), req.qint("limit", 200, 1, 5000))
+        out = tags.listing(con, req.q("prefix", ""), req.qint("limit", 200, 1, 5000))
+    finally:
+        con.close()
+    return [t for t in out if _visible_tag(t["name"], req.scope)] if req.scope else out
+
+
+@route("GET", "/api/tags/favorites")
+def favorites(req):
+    """Favorite tags in order: [{name, count, color}]."""
+    con = ro()
+    try:
+        return tags.favorites(con)
     finally:
         con.close()
 
 
-@route("GET", "/api/tags/file")
+@route("POST", "/api/tags/favorites")
+def set_favorites(req):
+    """{tags:[..]} replaces the whole list in this order."""
+    con = rw()
+    try:
+        names = tags.set_favorites(con, _names(req.b("tags")))
+        con.commit()
+        return {"ok": True, "tags": names}
+    finally:
+        con.close()
+
+
+@route("GET", "/api/tags/file", scoped=True)
 def of_file(req):
     con = ro()
     try:
+        req.check_ids(con, [int(req.q("id"))])
         return tags.of_file(con, int(req.q("id")))
     finally:
         con.close()
 
 
-@route("POST", "/api/tags/add")
+@route("POST", "/api/tags/add", scoped=True)
 def add(req):
     """{ids:[..] | id, tags:[..]} -> manual tags."""
     con = rw()
     try:
+        req.check_ids(con, _ids(req))
         n = tags.add(con, _ids(req), _names(req.b("tags")))
         con.commit()
         return {"ok": True, "added": n}
@@ -60,10 +91,11 @@ def add(req):
         con.close()
 
 
-@route("POST", "/api/tags/remove")
+@route("POST", "/api/tags/remove", scoped=True)
 def remove(req):
     con = rw()
     try:
+        req.check_ids(con, _ids(req))
         r = tags.remove(con, _ids(req), _names(req.b("tags")))
         con.commit()
         return {"ok": True, **r}
@@ -112,6 +144,30 @@ def rename(req):
         con.close()
 
 
+@route("POST", "/api/tags/move")
+def move(req):
+    """{name, parent} — make `name` a child of `parent` ('' / null = top level). Merges if needed."""
+    con = rw()
+    try:
+        new = tags.move(con, req.b("name"), req.b("parent") or "")
+        con.commit()
+        return {"ok": True, "name": new}
+    finally:
+        con.close()
+
+
+@route("POST", "/api/tags/reorder")
+def reorder(req):
+    """{names:[...]} siblings in the wanted order (drag and drop)."""
+    con = rw()
+    try:
+        parent = tags.reorder(con, _names(req.b("names")))
+        con.commit()
+        return {"ok": True, "parent": parent}
+    finally:
+        con.close()
+
+
 @route("POST", "/api/tags/delete")
 def delete(req):
     con = rw()
@@ -126,10 +182,10 @@ def delete(req):
 
 @route("POST", "/api/tags/meta")
 def meta(req):
-    """{name, color?, icon?, description?, pinned?} — also creates an (empty) pinned tag."""
+    """{name, color?, icon?, description?, pinned?, hidden?} — also creates an (empty) pinned tag."""
     con = rw()
     try:
-        tags.set_meta(con, req.b("name"), **{k: req.b(k) for k in ("color", "icon", "description", "pinned")
+        tags.set_meta(con, req.b("name"), **{k: req.b(k) for k in ("color", "icon", "description", "pinned", "hidden")
                                             if k in req.body()})
         con.commit()
         return {"ok": True}

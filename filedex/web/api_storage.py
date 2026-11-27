@@ -46,9 +46,28 @@ def organize(req):
     return out
 
 
-@route('POST', '/api/rename')
+def _scoped(req, ids):
+    if req.scope:
+        con = ro()
+        try:
+            req.check_ids(con, ids)
+        finally:
+            con.close()
+
+
+@route('POST', '/api/rename', scoped=True)
 def rename(req):
+    _scoped(req, [int(req.b('id'))])
     return _call(storage.rename, req.b('id'), req.b('name'), write=True)
+
+
+@route('POST', '/api/move', scoped=True)
+def move(req):
+    """{ids, category} -> {moved, errors}: filed files into another flat category they fit."""
+    _scoped(req, [int(i) for i in req.b('ids', [])])
+    out = _call(storage.move_to, req.b('ids', []), req.b('category'), write=True)
+    S.wake.set()
+    return out
 
 
 @route('GET', '/api/trash')
@@ -56,8 +75,9 @@ def trash_list(req):
     return _call(storage.trash_items, offset=req.qint('offset', 0, 0), limit=req.qint('limit', 100, 1, 500))
 
 
-@route('POST', '/api/trash')
+@route('POST', '/api/trash', scoped=True)
 def trash(req):
+    _scoped(req, [int(i) for i in req.b('ids', [])])
     return _call(storage.trash, req.b('ids', []), write=True)
 
 
@@ -84,5 +104,5 @@ def fix(req):
 @route('POST', '/api/views/export')
 def views_export(req):
     if not S.cfg.get('views', {}).get('dir'):
-        raise HttpError(400, '未配置 views.dir')
+        raise HttpError(400, 'views.dir is not configured')
     return views.export(S.cfg)

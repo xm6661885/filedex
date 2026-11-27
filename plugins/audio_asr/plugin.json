@@ -1,0 +1,34 @@
+{
+  "name": "audio_asr",
+  "description": "Audio: tags/duration like audio_tags, plus a speech transcript from asr-cli (remote ASR); long audio is cut into segments with ffmpeg",
+  "extensions": [
+    ".mp3",
+    ".flac",
+    ".m4a",
+    ".m4b",
+    ".aac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".wav",
+    ".wma",
+    ".ape",
+    ".wv",
+    ".aiff",
+    ".aif",
+    ".dsf"
+  ],
+  "priority": 10,
+  "options": {
+    "include_lyrics": true,
+    "segment_minutes": 10,
+    "max_minutes": 240,
+    "min_seconds": 3,
+    "language": "",
+    "prompt": "",
+    "timeout": 600,
+    "bitrate": "32k",
+    "skip_paths": []
+  },
+  "max_concurrency": 1
+}

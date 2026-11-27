@@ -44,16 +44,28 @@ def lock_path(cfg):
     return cfg["db_path"] + ".lock"
 
 
-def acquire_lock(cfg, wait=False):
-    """Single writer for bulk jobs (index / library apply). Returns fd or None if busy."""
+def acquire_lock(cfg, wait=False, kind=""):
+    """Single writer for bulk jobs (scan / file moves / library apply). Returns fd or None
+    if busy. kind="extract": separate lock that only keeps extraction runs from overlapping
+    (extraction doesn't move files, so it never needs the bulk lock)."""
     os.makedirs(os.path.dirname(cfg["db_path"]), exist_ok=True)
-    fd = os.open(lock_path(cfg), os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(lock_path(cfg) + (f".{kind}" if kind else ""), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         return fd
     except BlockingIOError:
         os.close(fd)
         return None
+
+
+def wait_lock(cfg, seconds, kind=""):
+    """acquire_lock, retrying for up to `seconds`. Returns fd or None."""
+    end = time.time() + seconds
+    while True:
+        fd = acquire_lock(cfg, kind=kind)
+        if fd is not None or time.time() >= end:
+            return fd
+        time.sleep(0.25)
 
 
 def as_list(v):
@@ -93,7 +105,7 @@ def search_filters(src):
         f["ext"] = exts
     if split_csv(src.get("not_ext")):
         f["not_ext"] = split_csv(src.get("not_ext"))
-    for k in ("under", "exclude", "tag", "not_tag", "plugin", "status", "category"):
+    for k in ("under", "exclude", "tag", "not_tag", "direct", "plugin", "status", "category", "keyword"):
         if many(k):
             f[{"tag": "tags", "not_tag": "not_tags"}.get(k, k)] = many(k)
     if one("min_size") is not None: f["min_size"] = parse_size(one("min_size"))
@@ -108,4 +120,5 @@ def search_filters(src):
     if flag("dirs"): f["include_dirs"] = True
     if flag("dirs_only"): f["dirs_only"] = True
     if flag("trashed"): f["trashed"] = True
+    if flag("fold"): f["fold"] = True
     return f

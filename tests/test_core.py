@@ -324,7 +324,7 @@ class MiscTests(Base):
         self.assertEqual(llm.resolve(cfg, {})["provider"], "fake")
         with self.assertRaises(ValueError):
             llm.resolve(cfg, {"provider": "nope"})
-        self.assertIn("缺少", llm.check({"provider": "x", "base_url": "u"}))
+        self.assertIn("missing", llm.check({"provider": "x", "base_url": "u"}))
         self.assertEqual(llm.chat(llm.resolve(self.cfg), "hi"), FakeLLM.reply)
 
     def test_tokens(self):
@@ -345,6 +345,59 @@ class MiscTests(Base):
         self.assertEqual(back["llm"]["providers"]["fake"]["api_key"], "k")
         self.assertEqual(back["web"]["password"], self.cfg["web"]["password"])
 
+
+
+# ---------------------------------------------------------------- thumbnails / tag order
+class ThumbAndOrderTests(Base):
+    def test_thumbs_pregenerated(self):
+        from PIL import Image
+        from filedex import thumbs
+        a = os.path.join(self.lib, "Pictures", "a.png"); os.makedirs(os.path.dirname(a), exist_ok=True)
+        Image.new("RGB", (800, 600), "red").save(a)
+        b = write(os.path.join(self.lib, "Pictures", "bad.png"), b"not an image")
+        self.index()
+        c = self.con()
+        self.assertEqual(thumbs.pending(c), 2)
+        r = thumbs.run(self.cfg, c)
+        self.assertEqual((r["thumbs"], r["failed"], r["left"]), (1, 1, 0))
+        fa, fb = self.fid(a), self.fid(b)
+        self.assertTrue(thumbs.cached(self.cfg, fa, thumbs.GRID, os.stat(a).st_mtime))
+        self.assertEqual(c.execute("SELECT thumb_ok FROM files WHERE id=?", (fb,)).fetchone()[0], 0)
+        self.assertEqual(db.search(c, "", ext=["png"], sort="name")[0]["thumb"], 1)
+        self.assertEqual(thumbs.pending(c), 0)  # failures are not retried every pass
+        os.utime(a, (1, 1)); self.index()
+        self.assertEqual(thumbs.pending(c), 1)  # changed file is redone
+        self.assertEqual(thumbs.run(self.cfg, c, force=True)["thumbs"], 1)
+        c.close()
+
+    def test_direct_order_move_hidden(self):
+        a = write(os.path.join(self.lib, "Documents", "a.md"), "a")
+        b = write(os.path.join(self.lib, "Documents", "b.md"), "b")
+        u = write(os.path.join(self.lib, "Documents", "u.md"), "u")
+        self.index()
+        c = self.con()
+        fa, fb, fu = self.fid(a), self.fid(b), self.fid(u)
+        tags.add(c, [fa], ["歌手"]); tags.add(c, [fb], ["歌手/周杰伦", "歌手"]); tags.add(c, [fa, fb], ["状态"]); c.commit()
+        # direct: has the tag itself, none of its sub-tags
+        self.assertEqual([r["id"] for r in db.search(c, "", direct=["歌手"])], [fa])
+        self.assertEqual(tags.tree(c, "歌手")["direct"], 1)
+        self.assertEqual([r["id"] for r in db.search(c, "", tagged=False)], [fu])
+        # manual sibling order beats count order
+        self.assertEqual([x["name"] for x in tags.tree(c)["children"]], ["歌手", "状态"])
+        tags.reorder(c, ["状态", "歌手"]); c.commit()
+        self.assertEqual([x["name"] for x in tags.tree(c)["children"]], ["状态", "歌手"])
+        with self.assertRaises(ValueError):
+            tags.reorder(c, ["状态", "歌手/周杰伦"])
+        # move under another tag keeps the label and the files
+        self.assertEqual(tags.move(c, "歌手/周杰伦", "状态"), "状态/周杰伦"); c.commit()
+        self.assertEqual([r["id"] for r in db.search(c, "", tags=["状态/周杰伦"])], [fb])
+        self.assertEqual(tags.move(c, "状态/周杰伦", ""), "周杰伦"); c.commit()
+        tags.set_meta(c, "状态", hidden=True); c.commit()
+        kids = {x["name"]: x for x in tags.tree(c)["children"]}
+        self.assertTrue(kids["状态"]["hidden"]); self.assertFalse(kids["歌手"]["hidden"])
+        ex = tags.export(c)
+        self.assertTrue(any(t["name"] == "状态" and t["hidden"] for t in ex["tags"]))
+        c.close()
 
 import atexit
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)

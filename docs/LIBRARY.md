@@ -12,10 +12,11 @@ folders carry file type or whole collections; everything else is hierarchical ta
   "categories": [
     {"name":"Pictures","ext":[".jpg",".png"]},
     {"name":"Documents","ext":[".txt",".pdf"]},
+    {"name":"Audio","ext":[],"accept":[".wav",".m4a"]},
     {"name":"Projects","dirs":true},
     {"name":"Others","default":true}
   ],
-  "inbox_poll_seconds":60,"auto_extract":true,"extract_batch":50,
+  "inbox_poll_seconds":60,"auto_extract":true,"extract_batch":50,"auto_thumbs":true,"thumb_batch":100,
   "trash_days":30,"upload_max_mb":4096,"reserve_mb":2048,
   "project_markers":[".git","package.json","pyproject.toml"]
 }}
@@ -25,7 +26,10 @@ The shipped defaults have more extensions and categories. Extension categories a
 flat, including the single default category for unmatched extensions. Lookup is
 case-insensitive. An extension can belong to only one category. `dirs:true` categories
 accept whole direct-child folders and direct files, and never reorganize their contents.
-No extension list is allowed on a dirs category. Names are unique case-insensitively,
+No extension list is allowed on a dirs category. A flat category may also list `accept`
+extensions: files of those types can be filed or moved there by hand (`storage move`, the
+Inbox File menu) and check/rebalance/rename leave them there, but nothing is routed there
+automatically (e.g. a sound-effects category next to the one that owns the audio extensions). Names are unique case-insensitively,
 nonempty, contain no slash, start with no dot and differ from the Inbox name. Extensions
 must start with a dot and be lowercase. Validation raises Chinese ValueError messages.
 
@@ -41,8 +45,8 @@ Names/segments reject traversal, leading dots, separators, control characters an
 longer than 240 UTF-8 bytes. Collisions become `name (2).ext`.
 
 Nothing leaves Inbox automatically. Inbox lists direct children with ids, metadata,
-tags, and extension suggestions. Folder suggestions exist only when all indexed files
-map to one extension category; project markers are informational, never auto-routing.
+tags, and extension suggestions for files. Folders get no suggestion: the UI defaults them
+to the dirs category (kept whole); project markers are informational, never auto-routing.
 
 `filedex storage organize ID... [-c CATEGORY|--split]` or `/api/inbox/organize`:
 
@@ -50,9 +54,19 @@ map to one extension category; project markers are informational, never auto-rou
 - A folder moves whole only into a dirs category, with all ids/tags/body retained.
 - Split sends individual files to their extension category. Their relative folder
   path inside Inbox becomes a manual tag (`Inbox/旅行/2026/a.jpg` → `旅行/2026`).
+  Tags on the folder or its sub-folders move onto the split files.
   Only empty directories are removed; excluded files remain in Inbox.
 
-Optional manual tags attach to all moved files. Moves use rename on the same filesystem,
+## Folder tags
+
+A tag on a folder applies to everything inside it (any depth): tag filters, untagged,
+tag-tree counts and views see the contained files as carrying it, while the link is
+stored once on the folder row. Organizing a whole folder with tags, or uploading a folder
+with tags (`/api/upload?dir=F/..&tag=X` tags the top folder `Inbox/F`), tags the folder
+only. Search with `fold=1` (the web tag pages) lists a matching folder once instead of
+its contents; the folder opens in the folder browser.
+
+Optional manual tags on a single file attach to that file. Moves use rename on the same filesystem,
 keep ids and are journaled. Uploads, organize and restore suffix collisions; explicit
 rename reports 409. A file renamed inside an extension category follows its new
 extension's category. A file inside a dirs-category collection stays there. Whole
@@ -92,6 +106,7 @@ than `trash_days`. Scans never delete trashed rows.
 filedex storage info
 filedex storage categories
 filedex storage inbox
+filedex storage add ~/Downloads/x.pdf -t SCNU/2026.10 --move   # scripts: import into Inbox, tagged
 filedex storage organize 5 6 -c Pictures
 filedex storage organize 9 --split
 filedex storage rename 5 new.jpg

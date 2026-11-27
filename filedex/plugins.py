@@ -5,10 +5,13 @@ Each plugin is a folder containing:
                 "options": {...defaults}, "max_concurrency": N (optional),
                 "priority": int (optional, higher wins when not set in ext_map),
                 "secrets": ["api_key", ...] (optional, option keys masked in UI/CLI),
-                "llm": true (optional: options "provider"/"model" pick an entry of
-                             cfg.llm.providers; resolved settings arrive as options["llm"])}
+                "llm": true (optional: cfg.plugins.<name>.provider/model, set under Settings →
+                             Models, pick an entry of cfg.llm.providers; resolved settings
+                             arrive as options["llm"]. Not declared in "options".)}
   main.py      def extract(path: str, options: dict) -> str | None
                (optional) def check(options) -> str | None   # error message if unusable
+               (optional) def incomplete(body, options) -> bool  # stored body is a failed result
+                          (found by `filedex reextract --incomplete`)
 Return value is the text to index (None/"" = nothing). Raise to mark an error.
 """
 import importlib.util, json, os, threading
@@ -54,6 +57,10 @@ class Plugin:
         fn = getattr(self.module(), "check", None)
         return fn(self.options) if fn else None
 
+    def incomplete(self, body):
+        fn = getattr(self.module(), "incomplete", None)
+        return bool(fn and fn(body, self.options))
+
 
 def discover(cfg):
     """Return (plugins_by_name, ext_to_plugin)."""
@@ -92,6 +99,22 @@ def discover(cfg):
         elif name in found and found[name].enabled:
             ext_map[e] = found[name]
     return found, ext_map
+
+
+def describe(cfg):
+    """JSON-able plugin list for /api/plugins (`filedex plugins --json`; imports every plugin)."""
+    found, ext_map = discover(cfg)
+    out = []
+    for name, p in found.items():
+        try:
+            chk = p.check() if p.enabled else None
+        except Exception as e:
+            chk = f"{type(e).__name__}: {e}"
+        out.append({"name": name, "description": p.manifest.get("description", ""), "enabled": p.enabled,
+                    "extensions": p.extensions, "active": sorted(e for e, x in ext_map.items() if x is p),
+                    "defaults": dict(p.default_options), "folder": p.folder, "check": chk, "secrets": p.secrets,
+                    "priority": p.priority, "llm": bool(p.manifest.get("llm"))})
+    return out
 
 
 def secret_keys(cfg):

@@ -12,21 +12,31 @@ or automatic import sources.
 | `storage.py` | categories, Inbox publication/listing/polling, organize/split, rename, trash/restore/empty/purge, layout check/fix, rebalance |
 | `library.py` | migration import specs: plan/apply/undo, summaries and compatible JSONL journals |
 | `indexer.py` | full scan, metadata registration, stable-id relocation, bounded extraction, after-index rules/backups/views |
-| `db.py` | schema v3, migrations, shared search/facet/tag/rule/bulk predicates |
+| `db.py` | schema v5, migrations, shared search/facet/tag/rule/bulk predicates |
+| `keywords.py` | optional LLM keywords from extracted content: batch phase after extraction, manual edits, search/facet helpers |
 | `config.py` | new config defaults, one-time in-memory legacy translation, shared Chinese category validation, secret masking |
 | `tags.py`, `views.py` | hierarchical tags, rules, suggestions, backups and generated symlink views |
 | `cli.py`, `cli_storage.py`, `cli_library.py`, `cli_tags.py` | shared backend commands |
-| `web/server.py` | HTTP dispatch, auth, confined paths, child indexing, in-process jobs, Inbox/extraction scheduler |
+| `web/server.py` | HTTP dispatch, auth, confined paths, child indexing/thumbnail processes, in-process jobs, Inbox/extraction/thumbnail scheduler |
 | `web/api_storage.py`, `api_files.py`, `api_admin.py` | storage, file/search and extraction/settings API; other route modules retain their roles |
-| `llm.py`, `plugins.py`, `agent.py`, `tokens.py` | providers/extractors, read-only agent and authentication tokens |
+| `llm.py`, `plugins.py`, `agent.py`, `tokens.py` | providers/extractors, read-only agent and API tokens (read-only/read-write, allow/deny tag scope) |
+| `web/api_advanced.py` | read-only SQL query route + LLM that writes the SQL (config `query`) |
+| `zipstream.py` | stored ZIP writer with an exact size up front (multi-file download, `/api/zip`) |
+| `thumbs.py` | pre-generated thumbnail cache (images via Pillow, video frames via ffmpeg) |
+| `web/` (repo root) | frontend: Preact + @preact/signals + Vite + TypeScript in `web/src`, built into `web/dist` |
 
 ## Data model
 
 `files` has stable integer ids, absolute path/dir/name/ext, metadata, plugin/status,
 origin and scan generation. Schema v3 adds `trashed REAL` (NULL means live) and
-`trash_from TEXT`. A trashed folder and its indexed descendants retain ids, body and
+`trash_from TEXT`; v4 adds `files.thumb_mtime/thumb_ok` (mtime the cached thumbnail was
+made for, and whether it worked) and `tags.ord` (manual sibling order, 0 = by count) and
+`tags.hidden` (folded in the sidebar). v5 adds the FTS column `kw` (keywords, one per line;
+the v4 table is rebuilt once on upgrade), `files.kw_status/kw_error` (NULL = to do once the
+body is non-empty, `done`, `error`, `manual`) and `tags.fav` (favorites position, 0 = none;
+favorites survive prune like pinned tags). A trashed folder and its indexed descendants retain ids, body and
 tags, with paths relocated under `.fdx-trash`. The FTS5 trigram table uses file ids as
-rowids. `tags`, `file_tags`, `rules`, `tag_suggestions` and `meta` retain their schemas.
+rowids.
 
 `db._build()` excludes trashed files by default for search, facets, tag tree, rules
 and bulk selection; `trashed=True` selects trash instead. Stats and suggestions ignore
@@ -38,8 +48,14 @@ and `trashed=1`. API search rows include a computed category; show includes tras
 
 Every public storage mutation takes `util.acquire_lock`, or accepts `locked=True`
 when the caller already holds that lock. Web rebalance jobs use `State.start_job`'s
-lock; CLI indexing and migration apply/undo also use the bulk lock. SQLite WAL
-supports small concurrent tag/manual edits.
+lock; scans and migration apply/undo also use the bulk lock. Extraction takes a separate `extract` lock (keyword runs their own `keywords` lock) (`acquire_lock(kind="extract")`), so only one
+extraction runs at a time but uploads, organize, rename and trash proceed alongside it.
+That is safe because extraction writes results by file id and only when the row is still
+pending with the mtime it read (a move keeps id and mtime; a replaced file is redone; an
+error after a move leaves the row pending). `filedex index` with a scan holds both locks
+and drops the bulk lock as soon as the scan ends. Uploads receive the body with no lock
+and wait up to 20 s for the bulk lock only to publish. SQLite WAL supports small
+concurrent tag/manual edits.
 
 Storage moves use same-filesystem `os.rename`, followed by `Indexer.relocate`, never
 deleting/reinserting the moved row. Names are checked as single segments. Real paths
@@ -62,28 +78,73 @@ rows are never removed by a scan. `register`/`register_dir`/`relocate` use
 
 Extraction has a bounded thread pool and a single database writer. `--no-scan`
 extracts pending rows only; `--newest-first` orders by descending id. Manual body rows
-are preserved. After indexing, rules, daily tag backups and optional views run.
+are preserved. An LLM reply without text raises `llm.EmptyReply` (after one retry with a
+doubled token budget when `finish_reason=length`), so the row becomes an error, not an
+empty success. Plugins may define `incomplete(body, options)`; `filedex reextract
+incomplete` / `POST /api/reextract {"scope":"incomplete"}` re-queues done rows it flags.
+Keywords are a separate phase (`keywords.run`: newest first, small LLM pool, single writer;
+a result is kept only if the body version — `indexed_at` — is unchanged). CLI `filedex
+index` still runs it after extraction when `keywords.enabled`; the web runs it as its own
+job (below). Connection failures (DNS, refused, timeout) stop a batch without marking rows. Changing a body resets generated keywords
+(`indexer.reset_keywords`); manual keywords stay. After indexing, rules, daily tag
+backups and optional views run.
 
 ## Scheduler and jobs
 
 The scheduler polls only the Inbox tree every `storage.inbox_poll_seconds`, registering
 new/changed entries and dropping vanished Inbox rows; it never organizes them. It
 purges expired trash once per day. If `auto_extract` is enabled, pending work exists,
-and extraction is not paused or busy, it runs a child process:
+and extraction is not paused or busy, it runs a child process. Background work (auto
+extraction, thumbnails, keywords) only runs when the user has been idle for
+`IDLE_SECONDS` (30 s): any write request (upload, tag, organize, …; not the background
+controls themselves) kills those children so they never hold the database, and they resume
+later. Thumbnails/keywords commit per row so the write lock is never held across slow work:
 
 ```
 filedex index --no-scan --limit <extract_batch> --newest-first --trace
 ```
 
-It continues productive batches immediately and backs off when plugins cannot make
-progress. `/api/sync` queues a scan plus one limited extraction batch. `/api/stop`
-kills the extraction process group and pauses automatic extraction until `/api/extract`.
+(with `--no-keywords --no-thumbs`). It continues productive batches immediately and backs
+off when plugins cannot make progress. `/api/sync` queues a scan plus one limited
+extraction batch. Thumbnail batches share that slot but yield to any user action.
+
+Keywords have their own thread and child slot (`State.keyword_loop`, `filedex keywords run
+--force --limit <keywords.batch>`, lock kind `keywords`), so they run alongside extraction
+and thumbnails: automatically when `keywords.enabled`, or after "Generate now"
+(`/api/keywords/generate {"scope"}`) until nothing is left. An extraction batch wakes it.
+
+`/api/stop {"kind"}` pauses one of extract | keywords | thumbs (killing its child); no kind
+pauses all three and cancels an in-process job.
 Status exposes that pause and live pending/Inbox/trash counts. No periodic full scan,
 settling timer, source importer or automatic organizer remains.
 
 API version 3 retains `/api/v1` aliases and existing cookie/Bearer/signed-link auth.
-Session-only storage/settings operations are specified in API.md. Frontend static
-files are independent of this backend change.
+Token limits are enforced in `Req._dispatch` before handlers run: `route(..., scoped=, write=)`
+declares whether a handler applies `req.scope` and whether it writes (default: POST). Limited
+tokens are refused on any route not marked `scoped=True` (deny by default); scoped handlers use
+`req.filters()` (search filters + `scope`) for lists and `req.check_ids()` / `db.in_scope()` for
+single files. `db._build(scope=(allow, deny))` uses the same tag/folder-tag matching as filters.
+Session-only storage/settings operations are specified in API.md.
+
+## Thumbnails
+
+Browsing never decodes originals. `thumbs.run()` makes 320px JPEGs newest first into
+`<data>/thumbs/<id%256>/<id>-<size>-<mtime>.jpg` and records `thumb_mtime/thumb_ok`; a
+changed mtime makes the file pending again, a failure is not retried until it changes
+(or `--force`). The scheduler runs `filedex thumbs --limit <storage.thumb_batch>` as a
+child process when `storage.auto_thumbs` is on and nothing else is busy; user jobs and
+sync kill that batch (it resumes later). `filedex index` ends with a thumbnail pass
+unless `--no-thumbs`. Search/Inbox/ls rows carry `thumb` (cached and current), and the
+UI only requests `/api/thumb` for those; larger preview sizes are made on demand by a `filedex thumbs --one` child (the server never loads PIL). `/api/plugins` likewise runs `filedex plugins --json` in a child. SQLite connections use no mmap and a 2–4 MB page cache; the unit sets `MALLOC_ARENA_MAX=2`.
+
+## Frontend
+
+`web/src`: Preact components with signals for shared state (`lib/store.ts`). Mutations
+bump `tagsVer`/`filesVer`, and every view that shows that data refetches, so the
+sidebar, lists, preview and editor stay in sync. Hash routing (`lib/router.ts`) keeps
+filters, page and the open preview/editor (`open=`/`edit=`) in the URL. Build with
+`cd web && npm run build` (install.sh does it); the server serves `web/dist` with
+immutable caching for hashed `/assets/*` and falls back to `index.html`.
 
 ## Tests
 

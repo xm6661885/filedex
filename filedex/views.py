@@ -17,12 +17,12 @@ def _safe(cfg, vdir):
         rr = os.path.realpath(r)
         bad.add(rr)
         if rr.startswith(vdir + "/"):
-            raise ValueError(f"views.dir 不能包含索引目录 {r}")
+            raise ValueError(f"views.dir must not contain the indexed directory {r}")
     if vdir in bad:
-        raise ValueError(f"views.dir 不能是 {vdir}")
+        raise ValueError(f"views.dir cannot be {vdir}")
     marker = os.path.join(vdir, ".filedex-views")
     if os.path.isdir(vdir) and os.listdir(vdir) and not os.path.exists(marker):
-        raise ValueError(f"{vdir} 已有其他内容，不是 filedex 生成的视图目录")
+        raise ValueError(f"{vdir} has other content and is not a filedex views directory")
     return vdir
 
 
@@ -34,7 +34,7 @@ def _seg(s):
 def export(cfg, con=None):
     vdir = (cfg.get("views") or {}).get("dir")
     if not vdir:
-        raise ValueError("未配置 views.dir")
+        raise ValueError("views.dir is not configured")
     vdir = _safe(cfg, vdir)
     own = con is None
     con = con or db.connect(cfg["db_path"], readonly=True)
@@ -49,7 +49,7 @@ def export(cfg, con=None):
             os.makedirs(os.path.join(tmp, *[_seg(p) for p in name.split("/")]), exist_ok=True)
         used = {}
         rows = con.execute("SELECT DISTINCT t.name, f.id, f.path, f.name FROM file_tags ft JOIN tags t ON t.id=ft.tag_id "
-                           "JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND f.is_dir=0 ORDER BY t.name, f.name")
+                           "JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL ORDER BY t.name, f.name")
         for tag, fid, path, fname in rows:
             d = os.path.join(tmp, *[_seg(p) for p in tag.split("/")])
             ln = _seg(fname)

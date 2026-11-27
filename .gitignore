@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 *.db
 *.db-*
+web/node_modules/
+web/dist/

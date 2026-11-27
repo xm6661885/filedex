@@ -1,7 +1,18 @@
 """API tokens for non-browser clients (iOS app, scripts): `Authorization: Bearer fdx_...`.
 
-Stored in <config dir>/tokens.json as sha256 hashes; the plain token is shown once at
-creation. A token grants the same access as a logged-in web session.
+Stored in <config dir>/tokens.json (mode 0600) with a sha256 hash for verification and
+the plain token, so Settings can show it again (tokens created before that only have the
+hash: use reset() to get a new secret). Each token has an access level and a tag scope:
+  write  False = read-only (GET and read-only POSTs); True = may change files and tags
+  allow  tags whose files (and sub-tags, and contents of tagged folders) are visible;
+         empty = every file
+  deny   tags that are never visible, even inside an allowed tag (deny wins)
+  dav    also usable as a read-only WebDAV password (/dav/, see web/api_dav.py);
+         dav_flat = tag folders also list their sub-tags' files, dav_extra = add
+         _Untagged and _Categories folders
+A token with allow/deny set ("scoped") can only call routes that understand scopes (see
+server.route(scoped=True)); everything else answers 403. Tokens without these fields have
+full access, like a web session. Session-only routes (config, tokens...) never accept tokens.
 """
 import hashlib, hmac, json, os, secrets, threading, time
 
@@ -41,22 +52,79 @@ def _save(data):
     _cache.update(mtime=os.path.getmtime(PATH), data=data)  # coarse mtimes: don't trust a re-stat
 
 
-def create(name):
+def _tags(v):
+    from . import db
+    out = []
+    for x in v or []:
+        x = db.norm_tag(str(x)) if str(x).strip() else ""
+        if x and x.lower() not in {o.lower() for o in out}:
+            out.append(x)
+    return out
+
+
+def _access(t):
+    return {"write": bool(t.get("write", True)), "allow": list(t.get("allow") or []), "deny": list(t.get("deny") or []),
+            "dav": bool(t.get("dav")), "dav_flat": bool(t.get("dav_flat")), "dav_extra": bool(t.get("dav_extra"))}
+
+
+DAV_KEYS = ("dav", "dav_flat", "dav_extra")
+
+
+def create(name, write=True, allow=(), deny=(), **dav):
     name = str(name or "").strip()[:80] or "token"
     tok = "fdx_" + secrets.token_urlsafe(32)
     with _lock:
         data = list(_load())
         tid = secrets.token_hex(4)
-        data.append({"id": tid, "name": name, "hash": _h(tok), "created": time.time(), "last_used": None})
+        data.append({"id": tid, "name": name, "hash": _h(tok), "token": tok, "created": time.time(), "last_used": None,
+                     "write": bool(write), "allow": _tags(allow), "deny": _tags(deny),
+                     **{k: bool(dav.get(k)) for k in DAV_KEYS}})
         _save(data)
-    return {"id": tid, "name": name, "token": tok}
+    return {"id": tid, "name": name, "token": tok, **_access(data[-1])}
+
+
+def update(tid, name=None, write=None, allow=None, deny=None, **dav):
+    """Change a token's name/access in place (the secret stays the same)."""
+    with _lock:
+        data = [dict(t) for t in _load()]
+        t = next((t for t in data if t["id"] == tid), None)
+        if t is None:
+            raise KeyError("token not found")
+        if name is not None: t["name"] = str(name).strip()[:80] or t["name"]
+        if write is not None: t["write"] = bool(write)
+        if allow is not None: t["allow"] = _tags(allow)
+        if deny is not None: t["deny"] = _tags(deny)
+        for k in DAV_KEYS:
+            if dav.get(k) is not None: t[k] = bool(dav[k])
+        _save(data)
+        return {"id": tid, "name": t["name"], **_access(t)}
+
+
+def access(tid):
+    """{write, allow, deny} of a token id (None if gone)."""
+    with _lock:
+        t = next((t for t in _load() if t["id"] == tid), None)
+        return _access(t) if t else None
 
 
 def listing():
     with _lock:
         data = _load()
         return [{"id": t["id"], "name": t["name"], "created": t["created"],
-                 "last_used": _used.get(t["id"], t.get("last_used"))} for t in data]
+                 "last_used": _used.get(t["id"], t.get("last_used")), "token": t.get("token"), **_access(t)} for t in data]
+
+
+def reset(tid):
+    """New secret for a token (old one stops working); keeps name and access."""
+    tok = "fdx_" + secrets.token_urlsafe(32)
+    with _lock:
+        data = [dict(t) for t in _load()]
+        t = next((t for t in data if t["id"] == tid), None)
+        if t is None:
+            raise KeyError("token not found")
+        t.update(hash=_h(tok), token=tok)
+        _save(data)
+    return {"id": tid, "token": tok}
 
 
 def revoke(tid):

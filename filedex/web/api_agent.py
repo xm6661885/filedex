@@ -18,34 +18,34 @@ def session(req):
     return agent.session_snapshot(S.cfg, agent.get_session(req.q("session")))
 
 
-@route("POST", "/api/agent/cancel")
+@route("POST", "/api/agent/cancel", write=False)
 def cancel(req):
     agent.get_session(req.b("session")).cancel.set()
     return {"ok": True}
 
 
-@route("POST", "/api/agent/clear")
+@route("POST", "/api/agent/clear", write=False)
 def clear(req):
     if req.b("session"):
         agent.clear_session(req.b("session"))
     return {"ok": True}
 
 
-@route("POST", "/api/agent/run")
+@route("POST", "/api/agent/run", write=False)
 def run(req):
     question = str(req.b("question", "")).strip()
     if not question or len(question) > 4000:
-        raise ValueError("请输入 1–4000 字的问题")
+        raise ValueError("Enter a question of 1–4000 characters")
     cfg = config.load()
     msg = llm.check_cfg(cfg, cfg.get("agent"))
     if msg:
         raise ValueError(msg)
     if not AGENT_SLOTS.acquire(blocking=False):
-        raise HttpError(429, "Agent 正在处理其他请求，请稍后重试")
+        raise HttpError(429, "The agent is busy with another request; try again later")
     try:
         sess = agent.get_session(req.b("session")) if req.b("session") else agent.new_session()
         if not sess.run_lock.acquire(blocking=False):
-            raise HttpError(409, "该 Agent 会话正在回答，请稍后")
+            raise HttpError(409, "This agent session is still answering; try again later")
         sess.cancel.clear()
     except Exception:
         AGENT_SLOTS.release()

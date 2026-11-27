@@ -13,6 +13,12 @@ def check(options):
     return llm.check(options.get("llm"))
 
 
+def incomplete(body, options):
+    """Rows stored before empty replies became errors: the summary marker with nothing after it."""
+    b = (body or "").strip()
+    return b.startswith("【LLM 概括】") and not b[len("【LLM 概括】"):].split("\n\n", 1)[0].strip()
+
+
 def extract(path, options):
     content = _text.extract(path, {"max_bytes": 20_000_000})
     if not content:
@@ -20,7 +26,8 @@ def extract(path, options):
     if len(content.strip()) < int(options.get("min_chars", 200)):
         return content  # too small to be worth an API call
     snippet = content[: int(options.get("max_input_chars", 12000))]
-    summary = llm.chat(options["llm"], options["prompt"].format(path=path, content=snippet), max_tokens=400)
+    summary = llm.chat(options["llm"], options["prompt"].format(path=path, content=snippet),
+                       max_tokens=int(options.get("max_output_tokens") or 2000))
     if options.get("include_full_text", True):
         return f"【LLM 概括】{summary}\n\n{content}"
     return f"【LLM 概括】{summary}"

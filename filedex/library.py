@@ -56,7 +56,7 @@ def projects_category(cfg):
 def root(cfg):
     r = cfg["storage"].get("root")
     if not r:
-        raise ValueError("未配置 storage.root")
+        raise ValueError("storage.root is not configured")
     return r
 
 
@@ -215,7 +215,7 @@ def plan(cfg, specs, settle_minutes=None, limit=None):
             src_root = os.path.abspath(os.path.expanduser(spec["path"]))
             mode = spec.get("mode", "copy")
             if mode not in ("copy", "move"):
-                raise ValueError(f"mode 只能是 copy/move: {spec['path']}")
+                raise ValueError(f"mode must be copy or move: {spec['path']}")
             settle = spec.get("settle_minutes", settle_minutes if settle_minutes is not None
                               else 0)
             cutoff = time.time() - float(settle) * 60 if settle else float("inf")
@@ -446,7 +446,7 @@ def apply(cfg, ops, log=None, stop=None):
     free = shutil.disk_usage(root(cfg)).free
     reserve = int(cfg["storage"].get("reserve_mb", 2048)) * 1024 * 1024
     if need and need > free - reserve:
-        raise RuntimeError(f"空间不足：需要 {util.human(need)}，可用 {util.human(free)}（保留 {util.human(reserve)}）")
+        raise RuntimeError(f"Not enough space: need {util.human(need)}, free {util.human(free)} (reserve {util.human(reserve)})")
     os.makedirs(journal_dir(cfg), exist_ok=True)
     jpath = os.path.join(journal_dir(cfg), time.strftime("%Y%m%d-%H%M%S") + ".jsonl")
     ix = Indexer(cfg, log=log)
@@ -538,7 +538,7 @@ def undo(cfg, journal, log=None):
                 if r.get("upload"):
                     from . import storage
                     fid = con.execute("SELECT id FROM files WHERE path=?", (dst,)).fetchone()
-                    if not fid: raise RuntimeError("上传文件未索引")
+                    if not fid: raise RuntimeError("Uploaded file is not indexed")
                     storage.trash(cfg, con, [fid[0]], locked=True)
                     st["reverted"] += 1
                 elif r["op"] == "dedupe":
@@ -549,23 +549,23 @@ def undo(cfg, journal, log=None):
                         st["kept"] += 1
                 elif r["mode"] == "copy":
                     if not os.path.exists(src):
-                        raise RuntimeError("原文件已不存在，保留副本")
+                        raise RuntimeError("Source file is gone; copy kept")
                     if r["op"] == "tree":
                         if _tree_stats(dst) != (r["files"], r["size"]):
-                            raise RuntimeError("目录导入后有改动，未删除")
+                            raise RuntimeError("Folder changed after import; not deleted")
                         shutil.rmtree(dst)
                         drop_tree(con, dst)
                         ids = []
                     else:
                         s2 = os.stat(dst)
                         if s2.st_size != r["size"] or abs(s2.st_mtime - r["mtime"]) > 1:
-                            raise RuntimeError("文件导入后有改动，未删除")
+                            raise RuntimeError("File changed after import; not deleted")
                         os.remove(dst)
                         ids = [x[0] for x in con.execute("SELECT id FROM files WHERE path=?", (dst,))]
                     drop_rows(con, ids); st["reverted"] += 1
                 else:
                     if os.path.lexists(src):
-                        raise RuntimeError("原位置已有文件")
+                        raise RuntimeError("A file already exists at the original location")
                     os.makedirs(os.path.dirname(src), exist_ok=True)
                     _move(dst, src)
                     if ix.in_scope(src) or "trash_state" in r:

@@ -64,12 +64,18 @@ def cmd_library(a, cfg):
 
 
 def cmd_token(a, cfg):
+    desc = lambda t: ("read/write" if t["write"] else "read-only") + (f"  allow: {', '.join(t['allow'])}" if t["allow"] else "") + \
+        (f"  deny: {', '.join(t['deny'])}" if t["deny"] else "")
     if a.tok_cmd == "create":
-        t = tokens.create(a.name)
-        print(f"id {t['id']} ({t['name']})\n{t['token']}\n(shown once — use as `Authorization: Bearer <token>`)")
+        t = tokens.create(a.name, write=not a.read_only, allow=a.allow, deny=a.deny)
+        print(f"id {t['id']} ({t['name']}, {desc(t)})\n{t['token']}\n(use as `Authorization: Bearer <token>`)")
     elif a.tok_cmd == "ls":
         for t in tokens.listing():
-            print(f"{t['id']}  {t['name']}  last used: {t['last_used'] or '-'}")
+            print(f"{t['id']}  {t['name']}  {desc(t)}  last used: {t['last_used'] or '-'}")
+    elif a.tok_cmd == "set":
+        t = tokens.update(a.id, name=a.name, write=None if a.write is None else a.write == "rw",
+                          allow=a.allow, deny=a.deny)
+        print(f"{t['id']}  {t['name']}  {desc(t)}")
     elif a.tok_cmd == "revoke":
         print("revoked" if tokens.revoke(a.id) else "no such token")
 
@@ -121,6 +127,13 @@ def register(sub):
     p = sub.add_parser("token", help="API tokens for apps/scripts (Authorization: Bearer)")
     ts = p.add_subparsers(dest="tok_cmd", required=True)
     s = ts.add_parser("create"); s.add_argument("name")
+    s.add_argument("--read-only", action="store_true", help="no changes (uploads, tags, edits, trash)")
+    s.add_argument("--allow", action="append", default=[], metavar="TAG", help="only files with this tag (repeatable; sub-tags included)")
+    s.add_argument("--deny", action="append", default=[], metavar="TAG", help="never files with this tag (repeatable; wins over --allow)")
+    s = ts.add_parser("set", help="change a token's name/access (the secret stays)"); s.add_argument("id")
+    s.add_argument("--name"); s.add_argument("--write", choices=["ro", "rw"])
+    s.add_argument("--allow", action="append", metavar="TAG", help="replaces the allow list (--allow '' clears it)")
+    s.add_argument("--deny", action="append", metavar="TAG", help="replaces the deny list (--deny '' clears it)")
     ts.add_parser("ls")
     s = ts.add_parser("revoke"); s.add_argument("id")
     p.set_defaults(fn=cmd_token)

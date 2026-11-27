@@ -10,12 +10,29 @@ Base URL: `https://filedex.xm728070.dpdns.org` (nginx → `[::1]:8768`).
 
 | method | how | can do |
 |---|---|---|
-| Bearer token | `Authorization: Bearer fdx_…` | everything except session-only settings, category/rebalance/fix/reextract and empty-trash operations |
+| Bearer token | `Authorization: Bearer fdx_…` | depends on the token's access (below); never session-only settings, category/rebalance/fix/reextract and empty-trash operations |
 | Browser session | `POST /api/login {"password"}` → `filedex_session` cookie (HttpOnly, SameSite=Strict, 30 days) | everything |
 | Signed link | `?id=&exp=&sig=` from `GET /api/link` | one file / its thumbnail, until `exp` |
 
-Create tokens in **设置 → API Token** or `filedex token create iPhone` (shown once;
-stored hashed in `~/.config/filedex/tokens.json`). Revoke with `filedex token revoke ID`.
+Create tokens in **Settings → API tokens** or `filedex token create iPhone` (also shown later in Settings;
+stored in `~/.config/filedex/tokens.json`). `POST /api/tokens/reset {id}` issues a new secret. Revoke with `filedex token revoke ID`.
+
+Token access (`filedex token create NAME [--read-only] [--allow TAG]… [--deny TAG]…`,
+`filedex token set ID --write ro|rw --allow … --deny …`, or the Access button in Settings):
+
+- `write: false` (read-only): `POST` routes answer 403, except read-only ones
+  (`/api/agent/run|cancel|clear`, `/api/query/sql|generate`, `/api/logout`).
+- `allow: [tags]`: only files carrying one of these tags (or a sub-tag, or sitting inside a
+  folder that does) are visible. Empty = all files.
+- `deny: [tags]`: files matching these are never visible, even inside an allowed tag (deny wins).
+  E.g. allow `SCNU`, deny `SCNU/Private`: everything under SCNU except SCNU/Private/….
+- A token with `allow`/`deny` ("limited") may only call scope-aware routes: search, facets,
+  show, file, thumb, link, ls (entries filtered), zip (folder contents filtered), preview/archive,
+  keywords (top + one file), `GET /api/tags` (names inside its scope), tags/file, tags/add,
+  tags/remove, edit, index_file, rename, trash and upload. Everything else answers 403
+  `Not available for API keys limited to tags`; out-of-scope ids answer 403
+  `Outside this API key's tags`. Limited uploads must carry an allowed (and no denied) `tag=`.
+- Tokens created before access settings existed have full access.
 
 Cookie-authenticated `POST`s are rejected when the `Origin` header is another site.
 
@@ -58,7 +75,8 @@ Shared by `/api/search`, `/api/facets`, `/api/tags/tree`, rule `filters`, bulk t
 | param | meaning |
 |---|---|
 | `q` | terms ANDed, case-insensitive substrings; `-term` excludes; `a\|b` either; `"quoted phrase"` |
-| `field` | `all` (default) · `name` · `path` · `content` · `fast` (= name+path) |
+| `field` | `all` (default: name+path+content+keywords) · `name` · `path` · `content` (= extracted text + keywords) · `keywords` · `fast` (= name+path) |
+| `keyword` | has exactly this keyword (case-insensitive, whole keyword; repeatable, AND) |
 | `ext` | `jpg,png` (repeatable); empty value = files without extension |
 | `not_ext` | exclude extensions |
 | `under` | path prefix (repeatable, OR) |
@@ -68,45 +86,78 @@ Shared by `/api/search`, `/api/facets`, `/api/tags/tree`, rule `filters`, bulk t
 | `tag` | has this tag **or a sub-tag** (repeatable, AND) |
 | `not_tag` | has neither this tag nor a sub-tag (repeatable) |
 | `tagged` | `1` any tag / `0` untagged |
+| `direct` | has this tag itself but **none of its sub-tags** (files not filed further down; repeatable) |
 | `after`, `before` | mtime: `2026-01-01`, `2026-01-01 12:00`, or relative `7d` `12h` `30m` `2w` |
 | `min_size`, `max_size` | `500k`, `10M`, `1G` |
 | `plugin`, `status` | extractor / status (repeatable) |
 | `has_content` | `1` / `0` |
 | `regex` | Python regex on full path (case-insensitive) |
 | `dirs`, `dirs_only` | include directories / only directories |
+| `fold` | `1`: with tag filters, show a tagged folder once instead of its contents (folder tags apply to everything inside) |
 
 ## Search & files
 
 ### `GET /api/search`
 Params: filters + `sort` (`rank` · `mtime` · `mtime_asc` · `size` · `size_asc` · `name` ·
 `name_desc` · `path` · `ctime`), `limit` (≤500, default 50), `offset`, `count` (cap for the
-total; 0 = don't count), `tags=0` (omit tags for speed).
+total; 0 = don't count), `tags=0` / `keywords=0` (omit tags / keywords for speed).
+Rows carry `tags` and `keywords` (list of strings).
 → `{"rows": [file row…], "total": n}` (`total` only when `count>0`).
 
 ### `GET /api/facets`
-`by` = `ext` · `dir` (+`depth`) · `plugin` · `status` · `year` · `month` · `tag`, plus filters.
+`by` = `ext` · `dir` (+`depth`) · `plugin` · `status` · `year` · `month` · `tag` · `keyword`, plus filters.
 → `[{"key", "count", "size"}]`.
 
 ### `GET /api/show?id=` (or `?path=`)
 File row + `trashed` (NULL or Unix seconds), `body` (indexed text), `body_chars`, `exists`, `category` (library folder),
-`tags` (with `rules: [{id, name}]` that maintain them), `suggestions` (pending AI tags).
+`tags` (with `rules: [{id, name}]` that maintain them), `suggestions` (pending AI tags), `keywords` (list),
+`kw_status` (`null` = waiting · `done` · `error` · `manual`) and `kw_error`.
 
 ### `GET /api/file?id=` (or `?path=`) `[&inline=1]`
 Streams the file. Supports `Range: bytes=…` (206 / 416), `HEAD`, `Last-Modified`,
-`Accept-Ranges`. `inline=1` → `Content-Disposition: inline` (HTML/SVG/JS are served as
-`text/plain`, with a sandbox CSP). Use this for AVPlayer / QuickLook / downloads.
+`Accept-Ranges`. `inline=1` → `Content-Disposition: inline` (HTML/JS are served as
+`text/plain`, with a sandbox CSP; SVG keeps `image/svg+xml` but always gets
+`Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'`, so it renders
+in `<img>` and never runs scripts). Use this for AVPlayer / QuickLook / downloads.
+
+### `GET /api/zip?ids=1,2,3[&name=]`
+Several files and/or folders as one ZIP (stored, no compression; folders recursively, keeping
+their structure; duplicate names get ` (2)`). Exact `Content-Length`, streamed in constant
+memory, Zip64 when over 4 GiB. Max 50000 files.
 
 ### `GET /api/link?id=&ttl=`
 Signed, auth-free URLs (default TTL 6 h, max 7 d), for consumers that can't add headers:
 `{"file": "/api/file?…&inline=1", "download": "/api/file?…", "thumb": "/api/thumb?…", "expires": ts}`.
 
 ### `GET /api/thumb?id=&size=`
-JPEG thumbnail of an image (incl. HEIC) or video frame (ffmpeg); `size` snaps to
-160/320/640/1024. Cached on disk; `Cache-Control: private, max-age=86400`. 415 for other types.
+JPEG thumbnail of an image (incl. HEIC) or video frame (ffmpeg). Sizes ≤320 return the
+pre-generated 320px grid thumbnail; 640/1024 are made on demand and cached.
+`Cache-Control: private, max-age=604800`. 415 for other types or when the pre-generated
+thumbnail failed. Search, Inbox and ls rows have `thumb` (1 = cached and current), so
+clients can show a type icon instead of asking.
+
+### `GET /api/preview/office?id=`
+Docx/xlsx/pptx → rendered HTML via officecli (`sandbox; default-src 'none'; style-src
+'unsafe-inline'; img-src data: 'self'; font-src data:`). Cached per mtime; stale renders
+deleted when re-converting. 501 if officecli is not installed, 413 over 40 MB, 415 for
+other types. UI shows this in an iframe alongside the raw text and indexed content.
+
+### `GET /api/archive?id=`
+`{"kind": "zip"|"tar", "entries": [{i, name, size, dir}], total, truncated (first 5000)}`
+`__MACOSX/`, `.DS_Store`, `Thumbs.db` filtered out. Zip names: UTF-8 flag or tries UTF-8
+→ GBK → as-is.
+
+### `GET /api/archive/entry?id=&i=[&inline=1]`
+One member read straight from the archive (nothing extracted to disk); PDF/images/text
+previewable inline (sanitized CSP), others download only. Max 64 MB per entry.
+
+### `POST /api/thumbs {"force"?}`
+Wake the background thumbnail pass now (`force` redoes every thumbnail).
+`GET /api/status` → `thumbs_pending` and `thumbs: {total, done, failed, pending}` (live images/videos); `busy` is `"thumbs"` while a batch runs.
 
 ### `GET /api/ls?path=&sort=name|mtime|size&offset=&limit=`
 Real directory listing confined to storage.root: `{"path","parent","entries":[{"name",
-"path","is_dir","size","mtime","id","status","plugin","tags"}],"total","offset"}`.
+"path","is_dir","size","mtime","id","status","plugin","thumb","tags"}],"total","offset"}`.
 The root lists only category folders and Inbox. `.fdx-*` and symlinks are hidden.
 `parent` is null at the root; default path is the root. Unindexed entries have null id
 and empty tags. Used for browsing dirs-category collections.
@@ -114,10 +165,13 @@ and empty tags. Used for browsing dirs-category collections.
 ### `POST /api/upload?name=a.jpg[&dir=rel/folder][&tag=x&tag=y]`
 Raw bytes, Content-Length required; upload limit `storage.upload_max_mb`, disk reserve
 `storage.reserve_mb`. Always lands in Inbox, retaining validated relative directory
-segments and registering created directories. Collisions suffix ` (2)`. No `organize`
-parameter or automatic organization. Wakes extraction.
+segments and registering created directories. Collisions suffix ` (2)` (`renamed: true`). No `organize`
+parameter or automatic organization. Wakes extraction. The body is received without any
+lock; publishing waits up to 20 s for a running scan/move, then answers 409 (retry later).
+Background extraction never blocks uploads. With `dir`, `tag`s go on the top folder (`Inbox/<first segment>`)
+and are inherited by its contents.
 
-→ `{"ok":true,"id":5,"path":"/home/x/Storage/Inbox/rel/folder/a.jpg"}`.
+→ `{"ok":true,"id":5,"path":"/home/x/Storage/Inbox/rel/folder/a.jpg","renamed":false}`.
 
 ### `POST /api/edit {"path", "body"}` · `POST /api/index_file {"path"}`
 Replace the indexed text (status `manual`, never overwritten) / re-extract one file now.
@@ -132,18 +186,24 @@ Tags are `/`-separated paths; the first segment is a dimension (`人物`, `主�
 One level of the tree, counted against the current search:
 
 ```json
-{"tag": {"id": 3, "name": "人物", "label": "人物", "color": null, "icon": null, "description": null, "pinned": 0},
+{"tag": {"id": 3, "name": "人物", "label": "人物", "color": null, "icon": null, "description": null, "pinned": 0, "ord": 0, "hidden": false},
  "path": [{"name": "人物", "label": "人物"}],
  "children": [{"id": 5, "name": "人物/永雏塔菲", "label": "永雏塔菲", "count": 2706, "size": 5000000000,
-               "has_children": false, "color": null, "icon": null, "description": null, "pinned": 0}],
+               "has_children": false, "color": null, "icon": null, "description": null, "pinned": 0, "ord": 0, "hidden": false}],
  "total": 2723, "direct": 0}
 ```
 
-Without `parent`: dimensions, plus `total` and `untagged`. Files of a folder:
+Children are sorted by `ord` (manual order, set by reorder) and then by count. `direct` =
+files with the tag itself but none of its sub-tags (list them with `search?direct=`).
+`hidden` tags are still returned; the web sidebar folds them away.
+Without `parent`: dimensions, plus `total` and `untagged` (list with `search?tagged=0`). Files of a folder:
 `GET /api/search?tag=人物/永雏塔菲&sort=mtime`. Typical app navigation: tree level →
 child folders + `search?tag=` grid with `/api/thumb` → `/api/show` → `/api/file`.
 
-### `GET /api/tags?prefix=&limit=` → `[{"name", "count", "pinned"}]` (autocomplete)
+### `GET /api/tags?prefix=&limit=` → `[{"name", "count", "pinned", "fav"}]` (autocomplete; `fav` = favorites position, 0 = none)
+### `GET /api/tags/favorites` → `[{"name", "count", "color"}]` in order · `POST /api/tags/favorites {"tags": [..]}`
+Favorite tags are offered first when tagging (edit page, autocomplete). POST replaces the
+whole list in the given order (missing tags are created); unused favorites are kept like pinned tags.
 ### `GET /api/tags/file?id=` → tags of one file with sources/rules
 
 ### Editing
@@ -155,9 +215,27 @@ child folders + `search?tag=` grid with `/api/thumb` → `/api/show` → `/api/f
 | `POST /api/tags/set` | `{"id", "tags"}` | make the file's manual tags exactly this list |
 | `POST /api/tags/bulk` | `{"q", "filters": {...}, "add": [..], "remove": [..]}` | every match (≤20000) |
 | `POST /api/tags/rename` | `{"from", "to"}` | rename/move a subtree; merges into an existing target; rules updated |
+| `POST /api/tags/move` | `{"name", "parent"}` | make the tag (and subtree) a child of `parent` (`""` = top level), keeping its label; merges if the target exists |
+| `POST /api/tags/reorder` | `{"names": [..]}` | manual order of sibling tags (same parent); others follow by count |
 | `POST /api/tags/delete` | `{"name"}` | tag + sub-tags removed from all files |
-| `POST /api/tags/meta` | `{"name", "color": "#rrggbb", "icon": "🎵", "description", "pinned"}` | display metadata; pinned tags survive without files |
+| `POST /api/tags/meta` | `{"name", "color": "#rrggbb", "icon", "description", "pinned", "hidden"}` | display metadata; pinned tags survive without files; hidden folds the tag in the sidebar |
 | `GET /api/tags/export` · `POST /api/tags/import` | export JSON | backup/restore of manual links, metadata, rules |
+
+## Keywords
+
+A background keyword job (separate from extraction and thumbnails) asks a model
+(provider/model/prompt/batch under `keywords` in the config) for search keywords once a
+file has content: automatically with `keywords.enabled`, otherwise only on request. They live
+in the FTS index (searched by `field=all|content|keywords`, filtered exactly by `keyword=`).
+A content change clears generated keywords; hand-set ones (`manual`) are kept.
+
+| endpoint | |
+|---|---|
+| `GET /api/keywords?id=` | `{"keywords": [..], "status", "error"}` of one file |
+| `GET /api/keywords?q=&…filters&limit=` | most common keywords among matches `[{"key", "count", "size"}]` |
+| `POST /api/keywords {"id", "keywords": [..]}` | set by hand (status `manual`); `[]` = back to automatic |
+| `POST /api/keywords/generate {"id"}` | generate now for one file (works even when the batch phase is off) → `{"keywords"}` |
+| `POST /api/keywords/generate {"scope": "errors"\|"all"\|"todo"}` | re-queue (manual ones stay; `todo` re-queues nothing) and run keyword batches now, even with automatic generation off → `{"count"}` |
 
 ## Rules
 
@@ -184,6 +262,10 @@ folder path, `{parent}` = containing folder, `{name}` `{stem}` `{ext}`, `{year}`
 
 ## AI tag suggestions
 
+Config `suggest`: provider, model, max_tags, body_chars, max_output_tokens and `prompt`
+(placeholders `{max_tags} {vocab} {path} {name} {size} {mtime} {origin} {have} {body}`;
+other braces stay literal; without `{body}` the content is appended). Reply: JSON array of tag paths.
+
 | endpoint | |
 |---|---|
 | `POST /api/suggest/run` | `{"ids": [..]}` · `{"q", "filters", "limit"}` · `{"untagged": true, "limit"}` → background job |
@@ -205,7 +287,7 @@ files.id and remain stable across moves/renames/trash/restore. All errors use
 ```json
 {"root":"/home/x/Storage","inbox":{"name":"Inbox","files":3,"bytes":123},
  "trash":{"files":2,"bytes":10},"free_bytes":123,"total_bytes":456,
- "categories":[{"name":"Pictures","ext":[".jpg"],"dirs":false,"default":false,
+ "categories":[{"name":"Pictures","ext":[".jpg"],"accept":[],"dirs":false,"default":false,
                 "files":2900,"bytes":1,"folders":0}]}
 ```
 
@@ -219,7 +301,8 @@ Body `{"categories":[{"name":"Pictures","ext":[".jpg"],"old_name":"Photos"},
 ordered list. `old_name` is optional, used only for a rename and not persisted.
 Validation: nonempty names, no slash/leading dot/Inbox name, unique ignoring case;
 lowercase dot-prefixed unique extensions, exactly one default, dirs categories have
-no ext list. Creates missing folders, relocates renamed rows and journals moves,
+no ext list. Optional `accept` (lowercase extensions, may repeat other categories' ones): held
+here when filed by hand, never routed here, not flagged/rebalanced. Creates missing folders, relocates renamed rows and journals moves,
 refuses to remove categories containing files, saves config and reloads state.
 
 → `{"ok":true,"misplaced":0}` (full rebalance mismatch count).
@@ -240,11 +323,11 @@ Direct children, database-backed, default mtime descending. Limit 1–500.
  {"id":5,"name":"a.jpg","path":"/home/x/Storage/Inbox/a.jpg","is_dir":false,
   "size":1,"mtime":1.0,"suggested":"Pictures","tags":["x"],"status":"pending"},
  {"id":9,"name":"MyApp","path":"/home/x/Storage/Inbox/MyApp","is_dir":true,
-  "size":999,"files":42,"mtime":1.0,"suggested":null,"is_project":true,"tags":[]}]}
+  "size":999,"files":42,"mtime":1.0,"is_project":true,"tags":[]}]}
 ```
 
-Folder size/files aggregate descendants; suggested is non-null only if all files map
-to one extension category. Project-marker detection is informational.
+Folder size/files aggregate descendants. Folders carry no `suggested` (they can only go
+to a dirs category or `split`). Project-marker detection is informational.
 
 ### `POST /api/inbox/organize`
 
@@ -266,6 +349,11 @@ stay in place. Folder renames require a top-level folder in Inbox or a dirs cate
 Collision → 409, no suffix. Moves are journaled.
 
 → `{"ok":true,"id":5,"path":"/home/x/Storage/Pictures/new.jpg","category":"Pictures"}`.
+
+### `POST /api/move {"ids": [..], "category"}` → `{"moved": [{id, path}], "errors": [{id, error}]}`
+Filed files (not Inbox items, not folders) into another flat category they fit: one whose `ext`
+routes them there, or that lists their extension under `accept`. Ids, tags and content stay.
+CLI: `filedex storage move CATEGORY ID...`.
 
 ### `POST /api/trash` · `GET /api/trash?offset=0&limit=100`
 
@@ -294,7 +382,7 @@ older than storage.trash_days.
 ### `GET /api/storage/check` · `POST /api/storage/fix` — POST session
 
 GET → `{"problems":[{"path":"/home/x/Storage/stray.txt",
-"kind":"stray_root_file","hint":"移入收件箱后整理"}]}` (up to 500).
+"kind":"stray_root_file","hint":"Move to Inbox, then organize"}]}` (up to 500).
 Kinds: `stray_root_file`, `nested_dir`, `wrong_category`, `unknown_top_dir`.
 Wrong-category hint is the suggested category; other hints describe moving to Inbox.
 
@@ -310,27 +398,53 @@ report into Inbox, retaining folder contents and journaling every move.
 Migration imports remain available through CLI plan/apply/undo/journals only.
 `POST /api/views/export {}` remains available to regenerate views.dir.
 
+## SQL query
+
+Web: Library → Filters → SQL query (limited to the current tag/category view). Read-only
+SQLite over the index (tables in `GET /api/query/schema`).
+
+- `GET /api/query/schema` → `{"schema": "CREATE TABLE …"}` (with the column comments).
+- `POST /api/query/sql {"sql", "limit"?, "filters"?}` → `{"columns", "rows": [[..]], "truncated", "ms"}`.
+  `filters` (same keys as search: tag, category, keyword, ...) keeps only rows whose `id`
+  column is a matching file/folder (the query must then return an `id` column).
+  One `SELECT`/`WITH` statement on a `mode=ro` + `query_only` connection; stopped after 15 s;
+  at most 2000 rows (default 500); long strings cut at 2000 chars. Errors answer 400.
+- `POST /api/query/generate {"prompt", "sql"?, "scope"?}` → `{"sql"}` (`scope`: label of the view, e.g. `tag X`, told to the model): the model (config `query`:
+  provider (default `xm-agent`), model, max_output_tokens, `prompt` = system prompt with
+  `{schema}` and `{now}`) writes the query; with `sql` it refines that one.
+
+Both are read-only POSTs (allowed for read-only tokens) but not for tag-limited tokens.
+
 ## Jobs, status, admin
 
 - `GET /api/status` retains stats, tags/tagged_files/rules/pending_suggestions, running,
   busy, job, last_error and db_bytes. Removes next_scan/scan_interval_minutes and adds
-  `{"extract_paused":false,"pending":10,"inbox":3,"trash":2}`. Pending counts live
+  `{"extract_paused":false,"pending":10,"inbox":3,"trash":2,"keywords":{"enabled":false,"todo":0,"done":0,"error":0,"manual":0,"paused":false,"requested":false,"running":false},"thumbs_paused":false}`. Pending counts live
   non-directory pending rows; Inbox/trash count files, not folders. Busy may be index,
   sync, rebalance, suggest or null. Job retains result/error/progress metadata.
 - `POST /api/sync {}` → `{"ok":true}` or 409 if busy. Queues full scan plus extraction
   limited by extract_batch (`filedex.cli index --trace --limit N`).
 - `POST /api/extract {"retry_errors":false}` → `{"ok":true}`. Unpauses extraction and
   wakes the scheduler; true also retries live error rows.
-- `POST /api/reextract {"scope":"errors"}` or `{"scope":"all"}` — session only.
+- `POST /api/reextract {"scope":"errors"|"incomplete"|"all", "plugin"?, "dry_run"?}` — session only.
   Sets live non-directory selected rows pending, preserving manual status and all
-  tags/ids. Wakes scheduler. → `{"ok":true}`.
-- `POST /api/stop {}` → `{"ok":true}`. Stops the current child batch/in-process job
-  and pauses automatic extraction until /api/extract.
+  tags/ids. `incomplete` = rows marked done whose plugin says the stored text is a failed
+  result (image_llm/text_llm: the model returned nothing, stored before empty replies
+  became errors). Wakes scheduler. → `{"ok":true,"count":n}`.
+- An LLM reply with no text (e.g. a reasoning model that spent `max_tokens` thinking,
+  `finish_reason=length`) is retried with twice the budget, then stored as an error, never
+  as an empty success.
+- `POST /api/stop {"kind"?}` → `{"ok":true}`. `kind`: `extract` | `keywords` | `thumbs`
+  pauses that background work (kills its batch) until `/api/extract`,
+  `/api/keywords/generate` or `/api/thumbs`; no kind pauses all three and stops an
+  in-process job. Keyword batches run in their own slot, so `busy` never says keywords;
+  see `keywords.running`.
 - `GET /api/log?since=seq` → `{"seq":1,"lines":[[1,1790000000.0,"message"]]}`.
 - `GET /api/errors` and `GET /api/skipped` retain shapes and exclude trash.
 - Session-only config, tokens and LLM-test routes retain their shapes:
-  `GET/POST /api/config`, `GET /api/tokens`, `POST /api/tokens/create {"name":"..."}`,
-  `POST /api/tokens/revoke {"id":"..."}`, `POST /api/llm/test {"provider":"...","model":"..."}`.
+  `GET/POST /api/config`, `GET /api/tokens` (each with `write`, `allow`, `deny`),
+  `POST /api/tokens/create {"name", "write"?, "allow"?, "deny"?}` (`write` defaults to true),
+  `POST /api/tokens/update {"id", "name"?, "write"?, "allow"?, "deny"?}`, `POST /api/tokens/revoke {"id":"..."}`, `POST /api/llm/test {"provider":"...","model":"..."}`.
 
 ## Agent
 
@@ -364,3 +478,15 @@ struct Filedex {
 //                                                   .init(name: "sort", value: "mtime"), .init(name: "count", value: "100000")])
 // AVPlayer: request /api/v1/link?id=… and play the returned `file` URL (Range supported).
 ```
+
+## WebDAV (read only)
+
+`/dav/` serves the tag tree to WebDAV clients (Finder, Windows Explorer, iOS Files, rclone).
+HTTP Basic: any user name, password = an API token with **WebDAV** on (Settings → API tokens).
+The token's allow/deny scope applies; hidden tags are left out; trash is never shown.
+Root = top-level tags (or the token's allowed tags). A tag folder holds its sub-tags plus files
+and folders carrying the tag itself; tagged folders show their real contents. Token switches:
+`dav_flat` (also list sub-tags' files in the parent), `dav_extra` (`_Untagged`, `_Categories`).
+Duplicate names in one folder become `name (id123).ext`. OPTIONS/PROPFIND/GET/HEAD (Range)
+only; PUT/DELETE/MKCOL/MOVE/COPY/PROPPATCH answer 403, LOCK 405. 10 failed logins per IP =
+15-minute block. Token fields: `dav`, `dav_flat`, `dav_extra` in `/api/tokens/create|update`.

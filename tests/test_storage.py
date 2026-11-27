@@ -28,6 +28,30 @@ class StorageTests(Base):
         storage.poll_inbox(self.cfg, self.c)
         return self.fid(p), p
 
+    def test_accept_category_and_move(self):
+        cats = copy.deepcopy(self.cfg['storage']['categories'])
+        cats.insert(3, {'name': 'Audio', 'ext': [], 'accept': ['.wav', '.m4a']})
+        storage.save_categories(self.cfg, self.c, cats)
+        self.assertEqual(storage.category_for_name(self.cfg, 'ding.wav'), 'Music')  # routing unchanged
+        fid, _ = self.put('ding.wav', 'x')
+        storage.organize(self.cfg, self.c, [{'id': fid, 'category': 'Music'}])
+        tags.add(self.c, [fid], ['SFX'], 'manual'); self.c.commit()
+        r = storage.move_to(self.cfg, self.c, [fid], 'Audio')
+        self.assertEqual((len(r['moved']), r['errors']), (1, []))
+        p = os.path.join(self.lib, 'Audio', 'ding.wav')
+        self.assertTrue(os.path.isfile(p))
+        self.assertEqual(self.c.execute('SELECT id FROM files WHERE path=?', (p,)).fetchone()[0], fid)
+        self.assertEqual([t['tag'] for t in tags.of_file(self.c, fid)], ['SFX'])
+        self.assertEqual(storage.rebalance_plan(self.cfg, self.c)['count'], 0)
+        self.assertFalse([x for x in storage.check(self.cfg, self.c)['problems'] if x['kind'] == 'wrong_category'])
+        storage.rename(self.cfg, self.c, fid, 'dong.wav')
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, 'Audio', 'dong.wav')))
+        other, _ = self.put('a.txt')
+        storage.organize(self.cfg, self.c, [{'id': other, 'category': 'Documents'}])
+        self.assertEqual(len(storage.move_to(self.cfg, self.c, [other], 'Audio')['errors']), 1)
+        with self.assertRaises(ValueError):
+            config.validate_categories([{'name': 'X', 'accept': ['WAV']}, {'name': 'O', 'default': True}])
+
     def test_helpers_validation_translation(self):
         self.assertEqual(storage.root(self.cfg), self.lib)
         self.assertEqual(storage.category_for_name(self.cfg, 'A.JPG'), 'Pictures')
@@ -56,6 +80,23 @@ class StorageTests(Base):
         self.assertNotIn('sources', cfg['storage'])
         self.assertNotIn('auto_organize', cfg['storage'])
 
+    def test_add_file_copy_and_move(self):
+        src = write(os.path.join(self.dir, 'out', 'r.pdf'), b'x')
+        a = storage.add_file(self.cfg, self.c, src, tag_names=['SCNU/2026.10'])
+        self.assertEqual(a['path'], os.path.join(storage.inbox(self.cfg), 'r.pdf'))
+        self.assertTrue(os.path.exists(src))
+        self.assertEqual([t['tag'] for t in tags.of_file(self.c, a['id'])], ['SCNU/2026.10'])
+        b = storage.add_file(self.cfg, self.c, src, move=True)
+        self.assertEqual(os.path.basename(b['path']), 'r (2).pdf')
+        self.assertFalse(os.path.exists(src))
+        self.assertEqual([n for n in os.listdir(storage.inbox(self.cfg)) if n.startswith('.fdx-up-')], [])
+        fd = util.acquire_lock(self.cfg)
+        try:
+            with self.assertRaises(BlockingIOError):
+                storage.add_file(self.cfg, self.c, b['path'], wait=0)
+        finally:
+            os.close(fd)
+
     def test_organize_rename_and_undo(self):
         fid, p = self.put('a.jpg')
         tags.add(self.c, [fid], ['x']); self.c.commit()
@@ -83,7 +124,7 @@ class StorageTests(Base):
         parent = self.fid(os.path.dirname(p))
         listed = storage.inbox_items(self.cfg, self.c)['items'][0]
         self.assertTrue(listed['is_project']); self.assertEqual(listed['files'], 2)
-        self.assertEqual(listed['suggested'], 'Documents')
+        self.assertNotIn('suggested', listed)
         with self.assertRaises(ValueError):
             storage.organize(self.cfg, self.c, [{'id': parent, 'category': 'Documents'}])
         moved = storage.organize(self.cfg, self.c, [{'id': parent, 'category': 'Projects'}], ['project'])
@@ -97,10 +138,11 @@ class StorageTests(Base):
         a, _ = self.put('旅行/2026/a.jpg')
         b, _ = self.put('旅行/b.txt')
         folder = self.fid(os.path.join(storage.inbox(self.cfg), '旅行'))
+        tags.add(self.c, [self.fid(os.path.join(storage.inbox(self.cfg), '旅行', '2026'))], ['trip'])
         result = storage.organize(self.cfg, self.c, [{'id': folder, 'category': 'split'}], ['extra'])
         self.assertEqual(result['errors'], [])
         self.assertEqual(len(result['moved']), 2)
-        self.assertEqual({t['tag'] for t in db.file_tags(self.c, [a])[a]}, {'旅行/2026', 'extra'})
+        self.assertEqual({t['tag'] for t in db.file_tags(self.c, [a])[a]}, {'旅行/2026', 'extra', 'trip'})
         self.assertEqual({t['tag'] for t in db.file_tags(self.c, [b])[b]}, {'旅行', 'extra'})
         self.assertFalse(os.path.exists(os.path.join(storage.inbox(self.cfg), '旅行')))
 
@@ -245,7 +287,7 @@ class StorageTests(Base):
         Indexer(self.cfg, log=lambda m: None).scan(self.c)
         self.assertIsNone(self.c.execute('SELECT id FROM files WHERE id=?', (old_id,)).fetchone())
         self.assertTrue(os.path.exists(old))
-        self.assertEqual(db.get_meta(self.c, 'schema_version'), '3')
+        self.assertEqual(db.get_meta(self.c, 'schema_version'), str(db.SCHEMA_VERSION))
         with mock.patch.object(config, 'CONFIG_PATH', os.path.join(self.dir, 'saved.json')):
             config.save({**self.cfg, 'roots': [self.src], 'library': {'root': self.src}, 'scan_interval_minutes': 1})
             with open(config.CONFIG_PATH) as f: saved = json.load(f)
@@ -363,7 +405,7 @@ class StorageApiTests(test_api.ApiTests):
         st, listing = self.call('GET', '/api/inbox?sort=name&offset=0&limit=1')
         self.assertEqual(st, 200)
         folder = listing['items'][0]
-        self.assertEqual(folder['suggested'], 'Documents')
+        self.assertNotIn('suggested', folder)
         self.assertEqual(self.call('POST', '/api/inbox/organize', {'items': [{'id': folder['id'], 'category': 'Documents'}]})[0], 400)
         st, out = self.call('POST', '/api/inbox/organize', {'items': [{'id': folder['id'], 'category': 'Projects'}], 'tags': ['project']})
         self.assertEqual((st, out['errors']), (200, []))
@@ -388,7 +430,15 @@ class StorageApiTests(test_api.ApiTests):
         self.assertEqual(self.call('POST', '/api/reextract', {'scope': 'all'}, headers=headers, auth=False)[0], 200)
         c = self.con()
         self.assertEqual(c.execute('SELECT status FROM files WHERE id=?', (fid,)).fetchone()[0], 'manual')
-        self.assertEqual({t['tag'] for t in db.file_tags(c, [fid])[fid]}, {'hello', 'project'})
+        # upload tag + organize tag sit on the folder; the file inherits both
+        self.assertEqual({t['tag'] for t in db.file_tags(c, [folder['id']])[folder['id']]}, {'hello', 'project'})
+        self.assertNotIn(fid, db.file_tags(c, [fid]))
+        for t in ('hello', 'project'):
+            self.assertIn(fid, [r['id'] for r in db.search(c, '', tags=[t], limit=10)])
+        self.assertEqual([r['id'] for r in db.search(c, '', tags=['hello'], fold=True, limit=10)], [folder['id']])
+        self.assertEqual(db.search(c, '', tagged=False, limit=10), [])
+        self.assertEqual(db.search(c, '', tags=['hello'], not_tags=['project'], limit=10), [])
+        self.assertEqual(tags.tree(c)['children'][0]['count'], 1)
         c.close()
         self.call('POST', '/api/stop', {})
         self.assertTrue(self.call('GET', '/api/status')[1]['extract_paused'])
@@ -399,7 +449,7 @@ class StorageApiTests(test_api.ApiTests):
         for field in ('next_scan', 'scan_interval_minutes'): self.assertNotIn(field, status)
         st, info = self.call('GET', '/api/storage')
         self.assertEqual(set(info), {'root', 'inbox', 'trash', 'free_bytes', 'total_bytes', 'categories'})
-        self.assertEqual(set(info['categories'][0]), {'name', 'ext', 'dirs', 'default', 'files', 'bytes', 'folders'})
+        self.assertEqual(set(info['categories'][0]), {'name', 'ext', 'accept', 'dirs', 'default', 'files', 'bytes', 'folders'})
         self.assertEqual(self.call('POST', '/api/trash', {'ids': [folder['id']]})[0], 200)
         self.assertEqual(self.call('POST', '/api/trash/empty', {'all': True})[0], 403)
         self.assertEqual(self.call('POST', '/api/trash/empty', {'all': True}, headers=headers, auth=False)[0], 200)

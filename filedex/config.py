@@ -6,6 +6,42 @@ CONFIG_DIR = os.environ.get("FILEDEX_CONFIG_DIR", os.path.join(HOME, ".config", 
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+SUGGEST_PROMPT = """你在为个人文件库打标签。标签是用 / 分隔的层级路径，第一段是维度，例如：
+人物/<人名或角色>  主题/<话题>/<子话题>  来源/<平台或渠道>  项目/<项目名>  类型/<内容语义类型>  机构/<单位>  时间/<事件或时期>  状态/<处理状态>
+规则：
+- 优先复用已有标签（见下），确有必要时才新建；可以新建维度，但要克制。
+- 不要重复文件格式、扩展名、所在大类文件夹或年份月份这类可从元数据得到的信息。
+- 只给出有把握的标签，最多 {max_tags} 个；没有合适的就输出 []。
+- 只输出一个 JSON 字符串数组，不要解释。
+
+已有标签（按使用次数）：
+{vocab}
+
+文件：{path}
+大小：{size}  修改时间：{mtime}{origin}
+已有的标签：{have}
+索引内容（可能是摘要、描述或全文节选）：
+{body}"""
+
+QUERY_PROMPT = """You write SQLite queries for a personal file index. Reply with exactly one read-only
+SELECT (or WITH ... SELECT) statement in a ```sql block, nothing else.
+
+Schema:
+{schema}
+
+Notes:
+- Live files: files.trashed IS NULL. Folders have is_dir=1; plain files is_dir=0.
+- Always select files.id AS id first when rows are files (the UI links it), then name and useful columns.
+- mtime/ctime/indexed_at are unix seconds; now = {now}. Show dates with datetime(mtime,'unixepoch','localtime').
+- Tags: tags.name is the full path ('SCNU/Timeline'). A tag includes its sub-tags:
+  tags.name = 'X' OR tags.name LIKE 'X/%'. Files link via file_tags(file_id, tag_id).
+  A tag on a folder applies to everything inside: also match files whose path starts with a tagged folder's path || '/'.
+- Content: fts.rowid = files.id; fts.body = extracted text, fts.kw = keywords (one per line).
+  Use fts.body LIKE '%term%' (or fts MATCH '"term"' for terms of 3+ chars).
+- files.ext is lowercase with the dot: '.pdf', '.jpg'. Sizes are bytes. Add LIMIT 200 unless asked for counts or everything.
+- If the user's message refines an earlier query, return the full new query."""
+
+
 DEFAULT = {
     "db_path": os.path.join(HOME, ".local", "share", "filedex", "index.db"),
     "exclude": [  # fnmatch against basename or full path
@@ -25,6 +61,7 @@ DEFAULT = {
     "plugins": {
         "text": {"enabled": True},
         "audio_tags": {"enabled": True},
+        "audio_asr": {"enabled": False},  # audio_tags + asr-cli transcript; takes over audio files when on
         "pdf": {"enabled": True},
         "office": {"enabled": True},
         "text_llm": {"enabled": True},
@@ -42,7 +79,21 @@ DEFAULT = {
     },
     "agent": {"provider": "", "model": "", "reasoning_effort": "", "max_output_tokens": 3000,
               "temperature": None, "extra_body": {}},
-    "suggest": {"provider": "", "model": "", "max_tags": 6, "body_chars": 3000, "max_output_tokens": 400},
+    # AI tag suggestions (tags.suggest). prompt placeholders: {max_tags} {vocab} {path} {name}
+    # {size} {mtime} {origin} {have} {body}; the reply should be a JSON array of tag paths
+    "suggest": {"provider": "", "model": "", "max_tags": 6, "body_chars": 3000, "max_output_tokens": 400,
+                "prompt": SUGGEST_PROMPT},
+    # LLM keywords generated from each file's extracted content (filedex/keywords.py).
+    # prompt placeholders: {content} {name} {path} {max}
+    "keywords": {"enabled": False, "provider": "", "model": "", "max_keywords": 12, "body_chars": 4000,
+                 "max_output_tokens": 300, "concurrency": 2, "batch": 20,
+                 "prompt": "为下面的文件内容提取最多 {max} 个检索关键词：人物、地点、作品、主题、专有名词和核心概念，"
+                           "可补充常用同义词或中英文对照。只输出 JSON 字符串数组，例如 [\"关键词1\", \"关键词2\"]。\n\n"
+                           "文件名：{name}\n内容：\n{content}"},
+    # Agent → SQL: the model writes a read-only SQLite query from a description (web/api_advanced.py).
+    # prompt = system prompt; placeholders {schema} (CREATE statements) {now} (unix time)
+    "query": {"provider": "xm-agent", "model": "", "max_output_tokens": 2000, "temperature": None,
+              "prompt": QUERY_PROMPT},
     # --- Library: flat-by-type storage; all other structure is tags (see docs/LIBRARY.md).
     "storage": {
         "root": "~/Storage",
@@ -50,6 +101,8 @@ DEFAULT = {
         "inbox_poll_seconds": 60,
         "auto_extract": True,
         "extract_batch": 50,
+        "auto_thumbs": True,        # pre-generate grid thumbnails in the background (small batches)
+        "thumb_batch": 100,
         "trash_days": 30,
         "upload_max_mb": 4096,
         "reserve_mb": 2048,         # keep this much disk free when importing/uploading
@@ -137,33 +190,39 @@ def _translate(data):
 
 def validate_categories(items, inbox="Inbox"):
     if not isinstance(items, list):
-        raise ValueError("分类必须是列表")
+        raise ValueError("categories must be a list")
     names, extensions, defaults = set(), set(), 0
     def name_ok(n):
         return isinstance(n, str) and n.strip() and not n.startswith(".") and not any(c in n for c in "/\\\0") and len(n.encode()) <= 240 and not any(ord(c) < 32 for c in n)
     if not name_ok(inbox):
-        raise ValueError("收件箱名称无效")
+        raise ValueError("Invalid Inbox name")
     for c in items:
         if not isinstance(c, dict) or not name_ok(c.get("name")):
-            raise ValueError("分类名称无效")
+            raise ValueError("Invalid category name")
         n = c["name"].casefold()
         if n == inbox.casefold() or n in names:
-            raise ValueError("分类名称重复或与收件箱相同")
+            raise ValueError("Duplicate category name or same as Inbox")
         names.add(n)
         exts = c.get("ext", [])
         if not isinstance(exts, list) or (c.get("dirs") and "ext" in c):
-            raise ValueError("目录分类不能有扩展名列表")
+            raise ValueError("A dirs category cannot have extensions")
         if c.get("dirs") and c.get("default"):
-            raise ValueError("目录分类不能是默认分类")
+            raise ValueError("A dirs category cannot be the default")
         for e in exts:
             if not isinstance(e, str) or not e.startswith(".") or len(e) < 2 or e != e.lower() or any(x in e for x in "/\\\0"):
-                raise ValueError("扩展名必须以点开头且为小写")
+                raise ValueError("Extensions must be lowercase and start with a dot")
             if e in extensions:
-                raise ValueError("扩展名重复")
+                raise ValueError("Duplicate extension")
             extensions.add(e)
+        acc = c.get("accept", [])
+        if not isinstance(acc, list) or (c.get("dirs") and acc):
+            raise ValueError("accept must be a list of extensions (not on a dirs category)")
+        for e in acc:
+            if not isinstance(e, str) or not e.startswith(".") or len(e) < 2 or e != e.lower() or any(x in e for x in "/\\\0"):
+                raise ValueError("Extensions must be lowercase and start with a dot")
         defaults += bool(c.get("default"))
     if defaults != 1:
-        raise ValueError("必须恰好有一个默认分类")
+        raise ValueError("Exactly one default category is required")
     return items
 
 

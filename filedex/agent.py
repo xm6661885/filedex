@@ -76,7 +76,7 @@ def get_session(key):
     with _sessions_lock:
         session = _sessions.get(key)
         if not session or time.time() - session.last_used > 3600:
-            raise ValueError("Agent 会话已过期")
+            raise ValueError("Agent session expired")
         session.last_used = time.time()
     return session
 
@@ -123,9 +123,9 @@ def session_snapshot(cfg, session):
 def _sql(cfg, session, args):
     sql = str(args.get("sql", "")).strip()
     if not re.match(r"^(SELECT|WITH|EXPLAIN)\b", sql, re.I):
-        raise ValueError("只允许 SELECT、WITH 或 EXPLAIN 查询")
+        raise ValueError("Only SELECT, WITH or EXPLAIN queries are allowed")
     if len(sql) > 20000:
-        raise ValueError("SQL 太长")
+        raise ValueError("SQL is too long")
     # A live files view protects arbitrary file queries. FTS must be joined directly
     # to that view; a raw FTS query would otherwise expose trashed text/aggregates.
     code = re.sub(r"'(?:''|[^'])*'", "''", sql)
@@ -134,7 +134,7 @@ def _sql(cfg, session, args):
         joins_live = re.search(r"\bFROM\s+fts\s+(?:INNER\s+)?JOIN\s+files\s+(?:AS\s+)?f\s+ON\s+f\.id\s*=\s*fts\.rowid\b(?=\s*(?:WHERE|GROUP|ORDER|LIMIT|HAVING|$))", code, re.I)
         joins_live = joins_live or re.search(r"\bFROM\s+files\s+(?:AS\s+)?f\s+(?:INNER\s+)?JOIN\s+fts\s+ON\s+(?:f\.id\s*=\s*fts\.rowid|fts\.rowid\s*=\s*f\.id)\b(?=\s*(?:WHERE|GROUP|ORDER|LIMIT|HAVING|$))", code, re.I)
         if not joins_live or len(re.findall(r"\bSELECT\b", code, re.I)) != 1 or re.search(r"\b(?:UNION|WITH|LEFT|RIGHT|FULL|CROSS|main|fts_\w+)\b", code, re.I):
-            raise ValueError("FTS 查询必须直接使用 FROM fts JOIN files f ON f.id=fts.rowid，不能包含子查询")
+            raise ValueError("FTS queries must use FROM fts JOIN files f ON f.id=fts.rowid directly, without subqueries")
     limit = max(1, min(int(args.get("max_rows", 80)), 200))
     con = db.connect(cfg["db_path"], readonly=True)
     con.execute("CREATE TEMP VIEW files AS SELECT * FROM main.files WHERE trashed IS NULL")
@@ -151,7 +151,7 @@ def _sql(cfg, session, args):
         cur = con.execute(sql)
         names = [c[0] for c in cur.description or []]
         if not names:
-            raise ValueError("查询没有返回列")
+            raise ValueError("Query returned no columns")
         raw = cur.fetchmany(limit + 1)
         truncated = len(raw) > limit
         raw = raw[:limit]
@@ -182,7 +182,7 @@ def _sql(cfg, session, args):
         more = truncated or len(shown) < len(raw)
         result = {"columns": names, "rows": shown, "returned": len(shown),
                   "more_rows": more, "found_files_total": len(session.files)}
-        return result, f"返回 {len(shown)} 行，累计找到 {len(session.files)} 个文件" + ("；还有更多行" if more else "")
+        return result, f"{len(shown)} rows, {len(session.files)} files found so far" + ("; more rows available" if more else "")
     finally:
         con.close()
 
@@ -196,7 +196,7 @@ def _image_data(path):
         pass
     with Image.open(path) as img:
         if img.width * img.height > 100_000_000:
-            raise ValueError("图片过大")
+            raise ValueError("Image too large")
         img.draft("RGB", (1024, 1024))
         img = ImageOps.exif_transpose(img)
         img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
@@ -216,7 +216,7 @@ def _read(cfg, session, args, resolve):
     finally:
         con.close()
     if not row:
-        raise ValueError("文件未索引")
+        raise ValueError("File is not indexed")
     path = resolve(row["path"])
     session.add([fid])
     body = row["body"] or ""
@@ -249,9 +249,9 @@ def _read(cfg, session, args, resolve):
             result["image_attached"] = True
         except Exception as e:
             result["image_error"] = f"{type(e).__name__}: {e}"
-    summary = (f"读取 {row['name']}：二进制前 256 字节" if result.get("binary_preview_hex")
-               else f"读取 {row['name']}：{len(text)} 字")
-    return result, summary + ("，附带图片" if image else ""), image
+    summary = (f"Read {row['name']}: first 256 binary bytes" if result.get("binary_preview_hex")
+               else f"Read {row['name']}: {len(text)} chars")
+    return result, summary + (", with image" if image else ""), image
 
 
 def settings(cfg):
@@ -267,31 +267,31 @@ def _completion(cfg, messages, emit, session, tool_choice="auto"):
     effort = s.get("reasoning_effort") or ""
     if effort:
         if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
-            raise ValueError("推理强度无效")
+            raise ValueError("Invalid reasoning effort")
         payload["reasoning_effort"] = effort
     temp = s.get("temperature")
     if temp is not None and temp != "":
         temp = float(temp)
         if not 0 <= temp <= 2:
-            raise ValueError("temperature 须在 0–2 之间")
+            raise ValueError("temperature must be between 0 and 2")
         payload["temperature"] = temp
     extra = s.get("extra_body") or {}
     if not isinstance(extra, dict):
-        raise ValueError("额外请求参数必须是 JSON 对象")
+        raise ValueError("Extra request params must be a JSON object")
     reserved = {"model", "messages", "tools", "tool_choice", "stream"}
     if reserved.intersection(extra):
-        raise ValueError("额外请求参数不能覆盖 model/messages/tools/tool_choice/stream")
+        raise ValueError("Extra request params cannot override model/messages/tools/tool_choice/stream")
     payload.update(extra)
     try:
         response = llm.request(s, payload, stream=True)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"模型 API HTTP {e.code}: {e.read(500).decode('utf-8', 'replace')}") from e
+        raise RuntimeError(f"Model API HTTP {e.code}: {e.read(500).decode('utf-8', 'replace')}") from e
     content = []
     calls = collections.OrderedDict()
     with response:
         for line in response:
             if session.cancel.is_set():
-                raise InterruptedError("已取消")
+                raise InterruptedError("Cancelled")
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
@@ -351,11 +351,11 @@ def run(question, cfg, session, emit, resolve):
               "file_tags(file_id,tag_id,source)。查某标签及其子标签：EXISTS(SELECT 1 FROM file_tags ft JOIN tags t ON t.id=ft.tag_id "
               "WHERE ft.file_id=f.id AND (t.name='人物/永雏塔菲' OR t.name LIKE '人物/永雏塔菲/%'))。"
               "先 SELECT name FROM tags 了解有哪些标签；按人物/主题/来源等找文件时优先用标签，再结合文件名和内容。"
-              "fts 是 FTS5 trigram 表，rowid=files.id，字段 name,path,body。"
+              "fts 是 FTS5 trigram 表，rowid=files.id，字段 name,path,body,kw（kw = LLM 从内容生成的关键词，每行一个，可能为空）。"
               "每个文件的文件名和路径在 files.name/files.path，也在 fts.name/fts.path；"
               "提取的索引内容在 fts.body。找文件时必须同时考虑文件名、路径和内容，不能只查 body。"
               "可先用 SELECT f.id,f.path,f.name FROM files f LEFT JOIN fts ON fts.rowid=f.id "
-              "WHERE f.is_dir=0 AND (f.name LIKE '%关键词%' OR f.path LIKE '%关键词%' OR fts.body LIKE '%关键词%')；"
+              "WHERE f.is_dir=0 AND (f.name LIKE '%关键词%' OR f.path LIKE '%关键词%' OR fts.body LIKE '%关键词%' OR fts.kw LIKE '%关键词%')；"
               "SQL 支持 JOIN、FTS5 MATCH、LIKE、聚合、排序、子查询，以及 size 字节数和 mtime Unix 秒数筛选。"
               "短于 3 字符的词用 LIKE；多词可组合 AND/OR，必要时换同义词并检查不同扩展名。"
               "若用 FTS5，示例：SELECT f.id,f.path FROM fts JOIN files f ON f.id=fts.rowid "
@@ -371,12 +371,12 @@ def run(question, cfg, session, emit, resolve):
     messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": question}]
     for turn in range(13):
         if session.cancel.is_set():
-            raise InterruptedError("已取消")
-        emit({"type": "stage", "text": f"模型思考 · 第 {turn + 1} 轮"})
+            raise InterruptedError("Cancelled")
+        emit({"type": "stage", "text": f"Thinking · round {turn + 1}"})
         answer, calls = _completion(cfg, messages, emit, session, "none" if turn == 12 else "auto")
         if not calls:
             if not answer.strip():
-                raise RuntimeError("模型没有返回内容")
+                raise RuntimeError("The model returned no content")
             refs = list(dict.fromkeys(int(x) for x in re.findall(r"\[\[file:(\d+)\]\]", answer)))
             cards = file_rows(cfg, session, ids=refs)["rows"]
             with session.lock:
@@ -399,7 +399,7 @@ def run(question, cfg, session, emit, resolve):
                 elif name == "read_file":
                     result, summary, image = _read(cfg, session, args, resolve)
                 else:
-                    raise ValueError("未知工具")
+                    raise ValueError("Unknown tool")
                 tool_text = json.dumps(result, ensure_ascii=False, default=str)
                 emit({"type": "tool_result", "name": name, "summary": summary,
                       "files_total": len(session.files), "sample": result.get("rows", [])[:3] if name == "sql_query" else []})

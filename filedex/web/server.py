@@ -5,19 +5,19 @@ Routes live in filedex/web/api_*.py and register themselves with @route. A handl
 (req) and returns a JSON-able value, or calls req.send_* itself and returns NOT_JSON.
 """
 import collections, hashlib, hmac, http.server, json, os, re, signal, socket, socketserver, \
-    subprocess, sys, threading, time, urllib.parse
+    shutil, subprocess, sys, threading, time, urllib.parse
 
 from .. import config, db, tokens
 
-STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DIST = os.path.join(REPO, "web", "dist")  # built frontend (cd web && npm run build)
 COOKIE = "filedex_session"
 SESSION_TTL = 30 * 86400
 API_VERSION = 3
 NOT_JSON = object()
-STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"),
-                "/app.css": ("app.css", "text/css; charset=utf-8"),
-                **{f"/{n}.js": (f"{n}.js", "text/javascript; charset=utf-8") for n in ("app", "files", "agent", "manage", "settings")}}
+STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
+                ".woff2": "font/woff2", ".json": "application/json"}
 ROUTES = {}  # (method, path) -> (fn, auth)
 
 
@@ -27,14 +27,20 @@ class HttpError(Exception):
         self.code = code
 
 
-def route(method, path, auth=True):
+def route(method, path, auth=True, scoped=False, write=None):
     """auth: False = public, True = cookie or Bearer token, "session" = browser login only
-    (config, tokens, destructive admin actions: a leaked app token can't change them)."""
+    (config, tokens, destructive admin actions: a leaked app token can't change them).
+    scoped: the handler applies req.scope (tag-limited tokens may call it; others get 403).
+    write: needs a read/write token (default: POST routes do)."""
     def deco(fn):
-        ROUTES[(method, path)] = (fn, auth)
+        ROUTES[(method, path)] = (fn, auth, scoped, method == "POST" if write is None else write)
         return fn
     return deco
 
+
+IDLE_SECONDS = 30  # background extraction/thumbnails/keywords wait this long after a user write
+# background controls themselves: they must not pause what they start
+CONTROL_ROUTES = {"/api/sync", "/api/extract", "/api/reextract", "/api/thumbs", "/api/stop", "/api/keywords/generate"}
 
 # ---------------------------------------------------------------- state / jobs
 class State:
@@ -51,7 +57,95 @@ class State:
         self.fails = {}  # ip -> [count, first_ts] login throttling
         self.retry = False
         self.extract_paused = False
+        self.extract_requested = False  # manual Resume: run batches even with auto_extract off
         self.sync_requested = False
+        self.thumbs_paused = False
+        self.keywords_paused = False
+        self.keywords_requested = False  # Generate now: run batches even with keywords.enabled off
+        self.kw_proc = None             # keyword batch child (own slot, see keyword_loop)
+        self.kw_wake = threading.Event()
+        self.proc_kind = "index"
+        self.proc_auto = False          # self.proc is background filler (auto extraction / thumbs)
+        self.active_at = 0.0            # last user write request; background work waits IDLE_SECONDS
+        self.yielding = False
+
+    def rw_con(self):
+        return db.connect(self.cfg["db_path"])
+
+    def run_thumbs(self):
+        """One bounded thumbnail batch in a child process (PIL/ffmpeg memory goes away with it)."""
+        cmd = [sys.executable, "-m", "filedex.cli", "thumbs", "-v", "--limit", str(max(1, int(self.cfg["storage"]["thumb_batch"])))]
+        self.stopping = False
+        self.proc_kind = "thumbs"
+        self.proc_auto = True
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                     text=True, bufsize=1, start_new_session=True, cwd=REPO)
+        last = ""
+        for line in self.proc.stdout:
+            line = line.rstrip("\n"); last = line
+            if line.startswith("[thumb]"):
+                self.say(line)
+        self.proc.wait(); self.proc.stdout.close(); self.proc = None
+        try:
+            return json.loads(last)
+        except ValueError:
+            return None
+
+    def run_keywords(self):
+        """One keyword batch in its own child process and slot (self.kw_proc): LLM-bound and
+        light, so it runs next to extraction/thumbnails instead of queueing behind them."""
+        n = max(1, int((self.cfg.get("keywords") or {}).get("batch") or 20))
+        cmd = [sys.executable, "-m", "filedex.cli", "keywords", "run", "-v", "--force", "--limit", str(n)]
+        self.kw_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                        text=True, bufsize=1, start_new_session=True, cwd=REPO)
+        last = ""
+        for line in self.kw_proc.stdout:
+            line = line.rstrip("\n"); last = line
+            if not line.startswith("{"):
+                self.say(line)
+        self.kw_proc.wait(); self.kw_proc.stdout.close(); self.kw_proc = None
+        try:
+            return json.loads(last)
+        except ValueError:
+            return None
+
+    @property
+    def keywords_running(self):
+        p = self.kw_proc
+        return p is not None and p.poll() is None
+
+    def keyword_loop(self):
+        """Background keyword batches: automatic when keywords.enabled, or after Generate now."""
+        from .. import keywords
+        while True:
+            self.kw_wake.clear()
+            cfg = self.cfg
+            more = False
+            try:
+                if ((cfg.get("keywords") or {}).get("enabled") or self.keywords_requested) and not self.keywords_paused \
+                        and self.idle():
+                    con = db.connect(cfg["db_path"], readonly=True)
+                    try:
+                        todo = keywords.todo(con)
+                    finally:
+                        con.close()
+                    if not todo:
+                        self.keywords_requested = False
+                    else:
+                        r = self.run_keywords() or {}
+                        if r.get("keywords_skipped"):
+                            self.keywords_requested = False
+                            self.say("keywords: " + r["keywords_skipped"])
+                        elif r.get("keywords_unreachable"):  # back off; next tick tries again
+                            self.say("keywords: model unreachable, retrying later: " + r["keywords_unreachable"])
+                        elif not r.get("left"):
+                            self.keywords_requested = False
+                        else:  # keep going while batches make progress
+                            more = bool(r.get("keywords", 0) + r.get("keyword_errors", 0)) and not self.keywords_paused
+            except Exception as e:
+                self.say(f"keywords: {type(e).__name__}: {e}")
+            if not more:
+                self.kw_wake.wait(min(60, max(5, float(cfg["storage"]["inbox_poll_seconds"]))))
 
     def say(self, m):
         print(m, flush=True)
@@ -73,30 +167,70 @@ class State:
         if self.sync_requested:
             return "sync"
         if self.proc is not None and self.proc.poll() is None:
-            return "index"
+            return self.proc_kind
         if self.job and self.job["thread"].is_alive():
             return self.job["kind"]
         return None
 
+    def idle(self):
+        return time.time() - self.active_at >= IDLE_SECONDS
+
+    def touch(self):
+        """A user write request: kill background filler (auto extraction, thumbnails, keywords)
+        so it can't hold the database; the scheduler resumes once the user is idle again."""
+        self.active_at = time.time()
+        kp = self.kw_proc
+        if kp is not None and kp.poll() is None:
+            self.say("— keywords: paused while you work —")
+            try:
+                os.killpg(kp.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        p = self.proc
+        if self.proc_auto and p is not None and p.poll() is None:
+            self.yielding = True
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for _ in range(50):
+                if self.proc is None:
+                    break
+                time.sleep(0.1)
+
+    def yield_thumbs(self):
+        """Thumbnail batches are background filler: kill one so a user action can start."""
+        p = self.proc
+        if self.proc_kind == "thumbs" and p is not None and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for _ in range(50):
+                if self.proc is None:
+                    break
+                time.sleep(0.1)
+
     def start_job(self, kind, fn, *, needs_lock=True):
         """Run fn(stop_event, log) in a thread; result/exception kept in self.job."""
         from ..util import acquire_lock
+        self.yield_thumbs()
         if self.busy():
-            raise HttpError(409, f"已有任务在运行（{self.busy()}）")
+            raise HttpError(409, f"Another job is running ({self.busy()})")
         fd = acquire_lock(self.cfg) if needs_lock else None
         if needs_lock and fd is None:
-            raise HttpError(409, "索引任务正在运行（可能是命令行），请稍后")
+            raise HttpError(409, "Indexing is running (maybe from the CLI); try later")
         stop = threading.Event()
         job = {"kind": kind, "stop": stop, "started": time.time(), "result": None, "error": None, "ended": None}
 
         def run():
-            self.say(f"— 开始：{kind} —")
+            self.say(f"— start: {kind} —")
             try:
                 job["result"] = fn(stop, self.say)
-                self.say(f"— 完成：{kind} — " + json.dumps(job["result"], ensure_ascii=False, default=str)[:600])
+                self.say(f"— done: {kind} — " + json.dumps(job["result"], ensure_ascii=False, default=str)[:600])
             except Exception as e:
                 job["error"] = f"{type(e).__name__}: {e}"
-                self.say(f"— 失败：{kind} — {job['error']}")
+                self.say(f"— failed: {kind} — {job['error']}")
             finally:
                 job["ended"] = time.time()
                 if fd is not None:
@@ -113,14 +247,17 @@ class State:
         return {"kind": j["kind"], "running": j["thread"].is_alive(), "started": j["started"], "ended": j["ended"],
                 "result": j["result"], "error": j["error"]}
 
-    def run_index(self, retry_errors=False, scan=False):
-        """Run `filedex index` in a child process (own session) so stop can kill it instantly."""
+    def run_index(self, retry_errors=False, scan=False, auto=False):
+        """Run `filedex index` in a child process (own session) so stop can kill it instantly.
+        auto: background batch that user activity may interrupt (see touch)."""
         cmd = [sys.executable, "-m", "filedex.cli", "index", "--trace"] + (["--retry-errors"] if retry_errors else [])
-        cmd += ["--limit", str(max(1, int(self.cfg["storage"]["extract_batch"])))]
+        cmd += ["--limit", str(max(1, int(self.cfg["storage"]["extract_batch"]))), "--no-thumbs", "--no-keywords"]
+        self.proc_kind = "index"
+        self.proc_auto = auto and not scan
         if not scan:
             cmd += ["--no-scan", "--newest-first"]
-        self.say("— 开始索引 —")
-        self.stopping = False
+        self.say("— indexing started —")
+        self.stopping = self.yielding = False
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      text=True, bufsize=1, start_new_session=True, cwd=REPO)
         last = ""
@@ -130,44 +267,68 @@ class State:
         rc = self.proc.wait()
         self.proc.stdout.close()
         self.proc = None
-        if self.stopping:
+        self.kw_wake.set()  # fresh bodies may need keywords
+        if self.yielding and not self.stopping:
+            self.yielding = False
+            self.say("— extraction paused while you work; resumes when idle —")
+        elif self.stopping:
             con = db.connect(self.cfg["db_path"])
             db.set_meta(con, "scan_state", "interrupted")
             db.set_meta(con, "last_scan_end", time.time())
             con.commit(); con.close()
-            self.say("— 已停止 — 未完成的文件保持 pending，下次继续")
+            self.say("— stopped — unfinished files stay pending for next run")
             self.last_error = None
         elif rc == 0:
-            self.say("— 完成 — " + last)
+            self.say("— done — " + last)
             self.last_error = None
         else:
             self.last_error = last or f"exit {rc}"
-            self.say("— 失败 — " + self.last_error)
+            self.say("— failed — " + self.last_error)
 
-    def stop(self):
-        self.extract_paused = True
-        self.sync_requested = False
+    def stop(self, kind=None):
+        """Pause background work: kind = extract | keywords | thumbs, None = everything (and jobs)."""
+        if kind in (None, "extract"):
+            self.extract_paused = True
+            self.extract_requested = False
+            self.sync_requested = False
+        if kind in (None, "keywords"):
+            self.keywords_paused = True
+            self.keywords_requested = False
+        if kind in (None, "thumbs"):
+            self.thumbs_paused = True
+        if kind in (None, "keywords") and self.keywords_running:
+            try:
+                os.killpg(self.kw_proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, AttributeError):
+                pass
+        own = {"extract": "index", "thumbs": "thumbs"}.get(kind)
         p = self.proc
-        if p and p.poll() is None:
+        if kind != "keywords" and p and p.poll() is None and (own is None or self.proc_kind == own):
             self.stopping = True
             try:
                 os.killpg(p.pid, signal.SIGKILL)  # whole group: plugin subprocesses too
             except ProcessLookupError:
                 pass
-        if self.job and self.job["thread"].is_alive():
+        if kind is None and self.job and self.job["thread"].is_alive():
             self.job["stop"].set()
 
     def request_sync(self):
         from ..util import acquire_lock
+        self.yield_thumbs()
         with self.lock:
             if self.running or self.sync_requested:
-                raise HttpError(409, "已有任务在运行")
+                raise HttpError(409, "Another job is running")
             fd = acquire_lock(self.cfg)
             if fd is None:
-                raise HttpError(409, "已有任务在运行")
+                raise HttpError(409, "Another job is running")
             os.close(fd)
             self.sync_requested = True
             self.wake.set()
+
+    @staticmethod
+    def work(cfg, con):
+        """Files the extraction child can still make progress on."""
+        return con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND status='pending' AND is_dir=0").fetchone()[0]
 
     def scheduler(self):
         from .. import storage
@@ -184,13 +345,14 @@ class State:
                             storage.poll_inbox(cfg, con); last_poll = now
                         if now - last_purge >= 86400:
                             storage.purge_trash(cfg, con); last_purge = now
-                        pending = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND status='pending' AND is_dir=0").fetchone()[0]
+                        pending = self.work(cfg, con)
                         if self.retry:
                             from ..util import acquire_lock
                             fd = acquire_lock(cfg)
-                            if fd is None: raise BlockingIOError('已有任务正在运行')
+                            if fd is None: raise BlockingIOError('Another job is running')
                             try:
-                                con.execute("UPDATE files SET status='pending' WHERE status='error' AND trashed IS NULL")
+                                from ..indexer import requeue
+                                requeue(cfg, con, "errors")
                                 con.commit(); self.retry = False
                                 pending = max(pending, 1)
                             finally:
@@ -198,16 +360,30 @@ class State:
                     finally:
                         con.close()
                     scan, self.sync_requested = self.sync_requested, False
-                    if scan or (cfg["storage"]["auto_extract"] and not self.extract_paused and pending):
-                        self.run_index(scan=scan)
+                    if scan or ((cfg["storage"]["auto_extract"] or self.extract_requested) and not self.extract_paused
+                                and pending and self.idle()):
+                        self.run_index(scan=scan, auto=True)
                         # Continue batches promptly; back off when plugins cannot make progress.
                         con = db.connect(cfg["db_path"], readonly=True)
                         try:
-                            remaining = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND status='pending' AND is_dir=0").fetchone()[0]
+                            remaining = self.work(cfg, con)
                         finally:
                             con.close()
                         if remaining and remaining < pending and not self.extract_paused:
                             continue
+                        if not remaining:
+                            self.extract_requested = False
+                    if cfg["storage"]["auto_thumbs"] and not self.thumbs_paused and self.busy() is None and self.idle():
+                        from .. import thumbs
+                        con = db.connect(cfg["db_path"], readonly=True)
+                        try:
+                            todo = thumbs.pending(con)
+                        finally:
+                            con.close()
+                        if todo:
+                            r = self.run_thumbs()
+                            if r and r.get("left") and r.get("thumbs", 0) + r.get("failed", 0) and not self.thumbs_paused:
+                                continue
             except BlockingIOError:
                 pass
             except Exception as e:
@@ -232,9 +408,9 @@ def resolve(path):
     r = root(S.cfg)
     if rp == r or rp.startswith(r + "/"):
         if any(x.startswith(".fdx-") for x in os.path.relpath(rp, r).split("/")):
-            raise PermissionError("内部目录不可访问")
+            raise PermissionError("Internal directories are off limits")
         return rp
-    raise PermissionError("不在存储目录内")
+    raise PermissionError("Outside the storage root")
 
 
 def ro():
@@ -301,7 +477,8 @@ class Req(http.server.BaseHTTPRequestHandler):
     def authed(self, session_only=False):
         h = self.headers.get("Authorization", "")
         if h.startswith("Bearer "):
-            return not session_only and tokens.verify(h[7:].strip()) is not None
+            self.token_id = tokens.verify(h[7:].strip())
+            return not session_only and self.token_id is not None
         for part in self.headers.get("Cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == COOKIE and "." in v:
@@ -309,6 +486,32 @@ class Req(http.server.BaseHTTPRequestHandler):
                 if ts.isdigit() and time.time() - int(ts) < SESSION_TTL and hmac.compare_digest(sig, sign(ts)):
                     return True
         return False
+
+    @property
+    def access(self):
+        """{write, allow, deny} of the API token in use; None for web sessions/full tokens."""
+        tid = getattr(self, "token_id", None)
+        a = tokens.access(tid) if tid else None
+        return a if a and (not a["write"] or a["allow"] or a["deny"]) else None
+
+    @property
+    def scope(self):
+        """(allow, deny) for db._build(scope=) / db.in_scope, or None = everything."""
+        a = self.access
+        return (a["allow"], a["deny"]) if a and (a["allow"] or a["deny"]) else None
+
+    def filters(self, src):
+        """util.search_filters(src) with this request's token scope applied."""
+        from .. import util
+        f = util.search_filters(src)
+        if self.scope:
+            f["scope"] = self.scope
+        return f
+
+    def check_ids(self, con, ids):
+        """403 unless every id is inside this request's token scope."""
+        if self.scope and db.in_scope(con, ids, self.scope) != {int(i) for i in ids}:
+            raise HttpError(403, "Outside this API key's tags")
 
     def _csrf_ok(self):
         """Cookie-authenticated writes must come from our own page (SameSite=Strict covers
@@ -326,23 +529,36 @@ class Req(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         self.path_only = u.path
         self.query = urllib.parse.parse_qs(u.query)
-        if method in ("GET", "HEAD") and u.path in STATIC_FILES:
-            name, ctype = STATIC_FILES[u.path]
-            return self.send(200, open(os.path.join(STATIC, name), "rb").read(), ctype,
-                             headers=[("Referrer-Policy", "same-origin")])
+        if u.path == "/dav" or u.path.startswith("/dav/"):
+            from . import api_dav
+            return api_dav.handle(self, method, u.path)
+        if method not in ("GET", "HEAD", "POST"):
+            return self.send(405, {"error": "method not allowed"}, headers=[("Allow", "GET, HEAD, POST, OPTIONS")])
+        if method in ("GET", "HEAD") and not u.path.startswith("/api/"):
+            return self._static(u.path)
         ent = ROUTES.get(("GET" if method == "HEAD" else method, u.path))
         if not ent:
             m = re.match(r"^/api/v1(/.*)$", u.path)  # versioned alias for app clients
             ent = ROUTES.get(("GET" if method == "HEAD" else method, "/api" + m.group(1))) if m else None
         if not ent:
             return self.send(404, {"error": "not found"})
-        fn, need_auth = ent
+        fn, need_auth, scoped, writes = ent
+        self.token_id = None
         if need_auth and not self.authed(session_only=need_auth == "session"):
             if need_auth == "session" and self.authed():
-                return self.send(403, {"error": "此操作需要网页登录（API token 无权限）"})
+                return self.send(403, {"error": "This action needs a web login (API tokens are not allowed)"})
             return self.send(401, {"error": "login required"})
+        if not need_auth and self.headers.get("Authorization", "").startswith("Bearer "):
+            self.authed()  # public routes (file/thumb) still apply a token's limits
+        acc = self.access
+        if acc and writes and not acc["write"]:
+            return self.send(403, {"error": "This API key is read-only"})
+        if acc and (acc["allow"] or acc["deny"]) and not scoped and need_auth:
+            return self.send(403, {"error": "Not available for API keys limited to tags"})
         if method == "POST" and need_auth and not self._csrf_ok():
             return self.send(403, {"error": "cross-origin request refused"})
+        if writes and re.sub(r"^/api/v1/", "/api/", u.path) not in CONTROL_ROUTES:
+            S.touch()  # user activity first: background work steps aside
         try:
             res = fn(self)
         except HttpError as e:
@@ -360,6 +576,26 @@ class Req(http.server.BaseHTTPRequestHandler):
         if res is not NOT_JSON:
             self.send(200, res)
 
+    def _static(self, path):
+        """web/dist: hashed /assets/* are cached forever, everything else falls back to index.html."""
+        rel = os.path.normpath(path.lstrip("/")) if path not in ("", "/") else "index.html"
+        p = os.path.join(DIST, rel)
+        if rel.startswith("..") or not os.path.isfile(p):
+            p = os.path.join(DIST, "index.html")
+            if not os.path.isfile(p):
+                return self.send(503, b"frontend not built: cd web && npm install && npm run build", "text/plain; charset=utf-8")
+        ctype = STATIC_TYPES.get(os.path.splitext(p)[1], "application/octet-stream")
+        cache = "public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache"
+        self.send_response(200)
+        for k, v in (("Content-Type", ctype), ("Content-Length", str(os.path.getsize(p))), ("X-Content-Type-Options", "nosniff"),
+                     ("X-Frame-Options", "DENY"), ("Referrer-Policy", "same-origin"), ("Cache-Control", cache)):
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            with open(p, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 256 * 1024)  # stream, never hold whole bundles
+
+
     def do_GET(self):
         self._dispatch("GET")
 
@@ -370,7 +606,14 @@ class Req(http.server.BaseHTTPRequestHandler):
         self._dispatch("POST")
 
     def do_OPTIONS(self):
-        self.send(204, b"", headers=[("Allow", "GET, HEAD, POST, OPTIONS")])
+        if self.path.startswith("/dav"):
+            return self._dispatch("OPTIONS")
+        self.send(204, b"", headers=[("Allow", "GET, HEAD, POST, OPTIONS"), ("DAV", "1")])  # Windows probes /
+
+    def __getattr__(self, name):  # WebDAV verbs (PROPFIND, LOCK, PUT...) -> _dispatch
+        if name.startswith("do_") and name[3:].isupper():
+            return lambda: self._dispatch(name[3:])
+        raise AttributeError(name)
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -384,7 +627,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def serve(cfg):
-    from . import api_auth, api_files, api_tags, api_storage, api_admin, api_agent  # noqa: F401 (register routes)
+    from . import api_auth, api_files, api_tags, api_storage, api_admin, api_agent, api_preview, api_advanced  # noqa: F401 (register routes)
     S.cfg = cfg
     db.init(cfg["db_path"])
     from .. import storage
@@ -397,5 +640,6 @@ def serve(cfg):
     Server.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
     httpd = Server((host, port), Req)
     threading.Thread(target=S.scheduler, daemon=True).start()
+    threading.Thread(target=S.keyword_loop, daemon=True).start()
     print(f"filedex web on [{host}]:{port}", flush=True)
     httpd.serve_forever()

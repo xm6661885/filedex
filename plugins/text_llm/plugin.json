@@ -39,12 +39,11 @@
   ],
   "max_concurrency": 2,
   "options": {
-    "provider": "",
-    "model": "",
     "include_full_text": true,
     "max_input_chars": 12000,
     "min_chars": 200,
-    "prompt": "用中文概括下面这个文件（路径：{path}）：用途、主要功能/函数/类、关键依赖与配置项。150字以内，只输出概括。\n\n{content}"
+    "prompt": "用中文概括下面这个文件（路径：{path}）：用途、主要功能/函数/类、关键依赖与配置项。150字以内，只输出概括。\n\n{content}",
+    "max_output_tokens": 2000
   },
   "llm": true
 }

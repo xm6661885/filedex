@@ -11,7 +11,7 @@ def info(req):
     return {"name": "filedex", "version": __version__, "api": API_VERSION,
             "auth": ["cookie", "bearer"], "authed": req.authed(),
             "features": ["search", "tags", "rules", "suggestions", "storage", "upload", "range", "thumbs",
-                         "signed_links", "agent", "views"],
+                         "signed_links", "agent", "views", "webdav"],
             "storage": True}
 
 
@@ -39,7 +39,7 @@ def login(req):
     raise HttpError(403, "wrong password")
 
 
-@route("POST", "/api/logout", auth=False)
+@route("POST", "/api/logout", auth=False, write=False)
 def logout(req):
     req.send(200, {"ok": True}, headers=[("Set-Cookie", f"{COOKIE}=; Path=/; Max-Age=0")])
     return NOT_JSON
@@ -52,14 +52,33 @@ def token_list(req):
 
 @route("POST", "/api/tokens/create", auth="session")
 def token_create(req):
-    t = tokens.create(req.b("name"))
+    """{name, write?, allow?:[tags], deny?:[tags]} -> {id, name, token (shown once), write, allow, deny}."""
+    t = tokens.create(req.b("name"), write=req.b("write", True) is not False, allow=req.b("allow") or [], deny=req.b("deny") or [],
+                      **{k: req.b(k) for k in tokens.DAV_KEYS})
     S.say(f"[token] created {t['id']} ({t['name']})")
+    return t
+
+
+@route("POST", "/api/tokens/update", auth="session")
+def token_update(req):
+    """{id, name?, write?, allow?, deny?} -> the token's new settings."""
+    t = tokens.update(str(req.b("id", "")), name=req.b("name"), write=req.b("write"), allow=req.b("allow"), deny=req.b("deny"),
+                      **{k: req.b(k) for k in tokens.DAV_KEYS})
+    S.say(f"[token] updated {t['id']}")
+    return t
+
+
+@route("POST", "/api/tokens/reset", auth="session")
+def token_reset(req):
+    """{id} -> {id, token}: new secret, old one stops working."""
+    t = tokens.reset(str(req.b("id", "")))
+    S.say(f"[token] new secret for {t['id']}")
     return t
 
 
 @route("POST", "/api/tokens/revoke", auth="session")
 def token_revoke(req):
     if not tokens.revoke(str(req.b("id", ""))):
-        raise KeyError("token 不存在")
+        raise KeyError("Token not found")
     S.say(f"[token] revoked {req.b('id')}")
     return {"ok": True}

@@ -1,7 +1,8 @@
 """SQLite schema and search.
 
 files           : one row per file, metadata + extraction status (+ origin = where it was imported from)
-fts             : FTS5 (trigram) over name / path / body, rowid == files.id
+fts             : FTS5 (trigram) over name / path / body / kw, rowid == files.id
+                  (kw = LLM keywords generated from body, one per line; files.kw_status tracks them)
 tags            : hierarchical tag tree ("人物/永雏塔菲" has parent "人物"); name is the full path
 file_tags       : (file, tag, source) — source = manual | import | llm | rule:<id>
 rules           : saved searches that keep tags in sync (filedex/tags.py)
@@ -11,7 +12,7 @@ queries shorter than 3 chars fall back to LIKE so nothing is silently missed.
 """
 import os, sqlite3, time
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -28,7 +29,10 @@ CREATE TABLE IF NOT EXISTS files(
   status TEXT NOT NULL DEFAULT 'pending',  -- pending|done|error|skip|manual (manual = user-edited body, never overwritten by the indexer)
   error TEXT,
   indexed_at REAL,
-  seen INTEGER NOT NULL DEFAULT 0          -- scan generation marker
+  seen INTEGER NOT NULL DEFAULT 0,         -- scan generation marker
+  origin TEXT, trashed REAL, trash_from TEXT, thumb_mtime REAL, thumb_ok INTEGER,
+  kw_status TEXT,                          -- NULL = to do (if body) | done | error | manual
+  kw_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
 CREATE INDEX IF NOT EXISTS idx_files_dir ON files(dir);
@@ -36,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_files_ext ON files(ext);
 CREATE INDEX IF NOT EXISTS idx_files_mtime ON files(mtime);
 CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-  name, path, body, tokenize='trigram case_sensitive 0'
+  name, path, body, kw, tokenize='trigram case_sensitive 0'
 );
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS tags(
@@ -45,7 +49,10 @@ CREATE TABLE IF NOT EXISTS tags(
   parent_id INTEGER,                         -- NULL = top-level dimension
   color TEXT, icon TEXT, description TEXT,
   pinned INTEGER NOT NULL DEFAULT 0,         -- keep even when no file uses it
-  created REAL NOT NULL
+  created REAL NOT NULL,
+  ord INTEGER NOT NULL DEFAULT 0,            -- manual order among siblings (0 = by count)
+  hidden INTEGER NOT NULL DEFAULT 0,         -- folded away in the sidebar
+  fav INTEGER NOT NULL DEFAULT 0             -- favorites list position (0 = not a favorite)
 );
 CREATE INDEX IF NOT EXISTS idx_tags_parent ON tags(parent_id);
 CREATE TABLE IF NOT EXISTS file_tags(
@@ -88,6 +95,22 @@ def _migrate(con):
     for name, typ in (("trashed", "REAL"), ("trash_from", "TEXT")):
         if name not in cols:
             con.execute(f"ALTER TABLE files ADD COLUMN {name} {typ}")
+    for name, typ in (("thumb_mtime", "REAL"), ("thumb_ok", "INTEGER")):  # pre-generated thumbnail state
+        if name not in cols:
+            con.execute(f"ALTER TABLE files ADD COLUMN {name} {typ}")
+    for name in ("kw_status", "kw_error"):
+        if name not in cols:
+            con.execute(f"ALTER TABLE files ADD COLUMN {name} TEXT")
+    tcols = {r[1] for r in con.execute("PRAGMA table_info(tags)")}
+    for name in ("ord", "hidden", "fav"):
+        if name not in tcols:
+            con.execute(f"ALTER TABLE tags ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+    if "kw" not in {r[1] for r in con.execute("PRAGMA table_info(fts)")}:
+        # FTS5 can't ALTER: rebuild with the keyword column (rowids kept)
+        con.execute("CREATE VIRTUAL TABLE fts_new USING fts5(name, path, body, kw, tokenize='trigram case_sensitive 0')")
+        con.execute("INSERT INTO fts_new(rowid,name,path,body,kw) SELECT rowid,name,path,body,'' FROM fts")
+        con.execute("DROP TABLE fts")
+        con.execute("ALTER TABLE fts_new RENAME TO fts")
     con.execute("CREATE INDEX IF NOT EXISTS idx_files_trashed ON files(trashed)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_files_origin ON files(origin)")
     set_meta(con, "schema_version", SCHEMA_VERSION)
@@ -102,8 +125,9 @@ def connect(path, readonly=False):
         con = sqlite3.connect(path, timeout=60, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=60000")
-    con.execute("PRAGMA cache_size=-16000")      # ~16MB, modest for 1.8GB RAM
-    con.execute("PRAGMA mmap_size=134217728")
+    # per-connection page cache; the kernel page cache holds the hot DB anyway (1.8GB host)
+    con.execute(f"PRAGMA cache_size={-2000 if readonly else -4000}")
+    con.execute("PRAGMA mmap_size=0")  # mmap'd pages count toward the service's RSS/cgroup
     if not readonly:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
@@ -187,8 +211,9 @@ def _esc(t):
     return "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-_COLS = {"all": ["name", "path", "body"], "name": ["name"], "path": ["path"],
-         "content": ["body"], "fast": ["name", "path"]}
+_COLS = {"all": ["name", "path", "body", "kw"], "name": ["name"], "path": ["path"],
+         "content": ["body", "kw"], "fast": ["name", "path"], "keywords": ["kw"]}
+FIELDS = tuple(_COLS)
 SORTS = {"rank": None, "mtime": "f.mtime DESC", "mtime_asc": "f.mtime",
          "size": "f.size DESC", "size_asc": "f.size", "name": "f.name", "name_desc": "f.name DESC",
          "path": "f.path", "ctime": "f.ctime DESC"}
@@ -197,11 +222,21 @@ SORTS = {"rank": None, "mtime": "f.mtime DESC", "mtime_asc": "f.mtime",
 def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_size=None,
            max_size=None, after=None, before=None, field="all", plugin=None, status=None,
            include_dirs=False, dirs_only=False, regex=None, has_content=None,
-           tags=None, not_tags=None, tagged=None, trashed=False, category=None, storage_root=None):
+           tags=None, not_tags=None, direct=None, tagged=None, trashed=False, category=None, storage_root=None,
+           keyword=None, fold=False, scope=None):
     """Shared FROM/WHERE for search(), facets() and tag tree/rules. Returns dict.
+    scope: (allow, deny) tag lists of a limited API token. allow non-empty = the row must match
+    one of them; deny = it must match none (deny wins). Same matching as tags/not_tags.
     tags: every listed tag must match (a tag matches its descendants too); not_tags: none
-    may match; tagged: True = has any tag, False = untagged."""
+    may match; direct: carries the tag itself but none of its sub-tags; tagged: True = has
+    any tag, False = untagged. A folder's tags count for everything inside it. fold: with tag
+    filters, list a matching folder once instead of its contents (rows whose parent folder
+    already matches are hidden; folders are included). keyword: each listed keyword must be
+    one of the file's keywords exactly (case-insensitive)."""
     groups = parse_query(query)
+    # folding needs the folder row itself to pass every filter, so only plain tag/category views fold
+    fold = fold and not (groups or ext or not_ext or keyword or regex or plugin or status or has_content is not None
+                         or any(v is not None for v in (min_size, max_size, after, before)) or dirs_only)
     where, args = ["f.trashed IS NOT NULL" if trashed else "f.trashed IS NULL"], []
     if category:
         if storage_root is None:
@@ -211,18 +246,60 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
         paths = [os.path.join(storage_root, c) for c in cats if c and not c.startswith(".") and "/" not in c and "\\" not in c]
         where.append("(" + " OR ".join("f.path LIKE ? ESCAPE '\\'" for _ in paths) + ")" if paths else "0")
         args.extend(_esc(p)[1:-1] + "/%" for p in paths)
-    if tags or not_tags:
+    allow, deny = scope or ((), ())
+    if tags or not_tags or direct or tagged is not None or allow or deny:
+        # A tag on a folder applies to everything below it: own(ids) = the row carries one of
+        # the tags, anc(ids) = the row sits strictly inside a folder that does.
         tree = tag_index(con)
+        own = lambda ids: f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id{'' if ids is None else ' AND ft.tag_id IN (' + _ids(ids) + ')'})"
+
+        def anc(ids):
+            ranges = _tagged_dirs(con, ids)
+            if not ranges:
+                return "0", []
+            a = []
+            for lo, hi in ranges: a += [lo, hi]
+            return "(" + " OR ".join("(f.path>=? AND f.path<?)" for _ in ranges) + ")", a
+
+        def match(ids):
+            sql, a = anc(ids)
+            return (f"({own(ids)} OR {sql})" if sql != "0" else own(ids)), a
+
+        pos, folds = [], []  # positive conditions, and their inherited-only halves for fold
+        for t in direct or []:
+            tid = tree.id(t)
+            ids = [tid] if tid is not None else []
+            pos.append(match(ids)); folds.append(anc(ids))
+            sub = tree.subtree(tid)[1:] if tid is not None else []
+            if sub:
+                sql, a = match(sub); where.append("NOT " + sql); args.extend(a)
         for t in tags or []:
-            ids = tree.subtree(t)
-            # unknown tag: match nothing (not silently ignore)
-            where.append(f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(ids)}))")
+            ids = tree.subtree(t)  # unknown tag: [] -> matches nothing (not silently ignored)
+            pos.append(match(ids)); folds.append(anc(ids))
         for t in not_tags or []:
             ids = tree.subtree(t)
             if ids:
-                where.append(f"NOT EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(ids)}))")
-    if tagged is not None:
-        where.append(("" if tagged else "NOT ") + "EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id)")
+                sql, a = match(ids); where.append("NOT " + sql); args.extend(a)
+        if tagged is not None:
+            sql, a = match(None)
+            if tagged:
+                pos.append((sql, a)); folds.append(anc(None))
+            else:
+                where.append("NOT " + sql); args.extend(a)
+        if allow:  # any one of them (OR), unlike tags (AND)
+            sql, a = match(sorted({i for t in allow for i in tree.subtree(t)}))
+            where.append(sql); args.extend(a)
+        deny_ids = sorted({i for t in deny for i in tree.subtree(t)})
+        if deny_ids:
+            sql, a = match(deny_ids); where.append("NOT " + sql); args.extend(a)
+        for sql, a in pos:
+            where.append(sql); args.extend(a)
+        if fold and folds:
+            # one row per match: hide rows whose parent folder already matches every condition
+            where.append("NOT (" + " AND ".join(sql for sql, _ in folds) + ")")
+            for _, a in folds: args.extend(a)
+    if fold and (tags or direct or tagged):
+        include_dirs = True
     if dirs_only:
         where.append("f.is_dir=1")
     elif not include_dirs:
@@ -262,16 +339,22 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
 
     cols = _COLS[field]
     need_body = has_content is not None
+    kws = [keyword] if isinstance(keyword, str) else [k for k in (keyword or []) if k]
+    for k in kws:
+        # kw is one keyword per line: wrap both sides in newlines for an exact-line match
+        where.append("(char(10)||coalesce(fts.kw,'')||char(10)) LIKE ? ESCAPE '\\'")
+        args.append("%" + _esc("\n" + " ".join(str(k).split()) + "\n")[1:-1] + "%")
+        need_body = True
     fts_groups = [alts for neg, alts in groups if not neg and all(len(x) >= 3 for x in alts)]
     like_groups = [(neg, alts) for neg, alts in groups if neg or any(len(x) < 3 for x in alts)]
     use_fts = bool(fts_groups)
-    src = (lambda c: f"fts.{c}") if use_fts else (lambda c: "coalesce(fts.body,'')" if c == "body" else f"f.{c}")
+    src = (lambda c: f"fts.{c}") if use_fts else (lambda c: f"coalesce(fts.{c},'')" if c in ("body", "kw") else f"f.{c}")
     for neg, alts in like_groups:
         parts = []
         for x in alts:
             for c in cols:
                 parts.append(f"{src(c)} LIKE ? ESCAPE '\\'"); args.append(_esc(x))
-                need_body |= c == "body"
+                need_body |= c in ("body", "kw")
         where.append(("NOT " if neg else "") + "(" + " OR ".join(parts) + ")")
     if has_content is not None:
         where.append(("" if has_content else "NOT ") + "(length(coalesce(fts.body,''))>0)")
@@ -288,6 +371,33 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
     return {"groups": groups, "frm": frm, "where": where, "args": args, "use_fts": use_fts}
 
 
+def in_scope(con, ids, scope):
+    """Subset of file/folder ids visible under scope (None = no limit). Trashed rows count
+    as out of scope for limited tokens."""
+    ids = [int(i) for i in ids]
+    if not scope or not (scope[0] or scope[1]):
+        return set(ids)
+    if not ids:
+        return set()
+    b = _build(con, "", include_dirs=True, scope=scope)
+    sql = f"SELECT f.id {b['frm']} WHERE {' AND '.join(b['where'])} AND f.id IN ({_ids(ids)})"
+    return {r[0] for r in con.execute(sql, b["args"])}
+
+
+def _tagged_dirs(con, ids):
+    """[(lo, hi)] path ranges strictly inside folders carrying one of tag ids (None = any
+    tag); nested folders are merged into their outermost tagged ancestor."""
+    sql = "SELECT DISTINCT d.path FROM file_tags ft JOIN files d ON d.id=ft.file_id WHERE d.is_dir=1 AND d.trashed IS NULL"
+    if ids is not None:
+        if not ids: return []
+        sql += f" AND ft.tag_id IN ({_ids(ids)})"
+    out = []
+    for (p,) in sorted(tuple(r) for r in con.execute(sql).fetchall()):
+        if out and p.startswith(out[-1][0]): continue  # inside the previous tagged folder
+        out.append((p + "/", p + "0"))  # '0' sorts right after '/'
+    return out
+
+
 def _ids(ids):
     return ",".join(str(int(i)) for i in ids) or "NULL"
 
@@ -297,10 +407,10 @@ def norm_tag(name):
     parts = [p.strip() for p in str(name or "").replace("\\", "/").split("/")]
     parts = [p for p in parts if p]
     if not parts:
-        raise ValueError("标签名为空")
+        raise ValueError("Tag name is empty")
     for p in parts:
         if len(p) > 120 or any(ord(c) < 32 for c in p):
-            raise ValueError(f"标签名无效: {p[:40]}")
+            raise ValueError(f"Invalid tag name: {p[:40]}")
     return "/".join(parts)
 
 
@@ -348,8 +458,9 @@ def file_tags(con, ids):
 
 
 def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", count_cap=0,
-           with_tags=False, **flt):
-    """Return list of dict rows. field: all|name|path|content|fast (fast = name+path only).
+           with_tags=False, with_keywords=False, **flt):
+    """Return list of dict rows. field: all|name|path|content|fast|keywords (fast = name+path
+    only; content = body + keywords; all = everything).
     Query syntax: terms ANDed, `-term` excludes, `a|b` either, "quoted" literal.
     count_cap>0: return (rows, total) where total counts matches up to count_cap."""
     field = flt.get("field", "all")
@@ -357,11 +468,12 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
     w = " AND ".join(b["where"])
     wsql = f"{b['frm']} {'WHERE ' + w if w else ''}"
     order = SORTS[sort]
-    sel = "f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir, f.plugin, f.status, f.origin"
+    sel = ("f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir, f.plugin, f.status, f.origin, "
+           "(f.thumb_ok=1 AND f.thumb_mtime=f.mtime) AS thumb")
     terms = [x for neg, alts in b["groups"] if not neg for x in alts]
     if b["use_fts"]:
         snip = "NULL" if field == "fast" else f"snippet(fts, 2, '[', ']', '…', {int(snippet_len)})"
-        sql = (f"SELECT {sel}, bm25(fts, 10.0, 3.0, 1.0) AS score, {snip} AS snip {wsql} "
+        sql = (f"SELECT {sel}, bm25(fts, 10.0, 3.0, 1.0, 4.0) AS score, {snip} AS snip {wsql} "
                f"ORDER BY {order or 'score'} LIMIT ? OFFSET ?")
         rows = con.execute(sql, b["args"] + [limit, offset]).fetchall()
     else:
@@ -380,6 +492,9 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
         ft = file_tags(con, [r["id"] for r in out])
         for r in out:
             r["tags"] = ft.get(r["id"], [])
+    if with_keywords and out:
+        from . import keywords
+        keywords.attach(con, out)
     if count_cap:
         total = con.execute(f"SELECT count(*) FROM (SELECT 1 {wsql} LIMIT ?)", b["args"] + [count_cap]).fetchone()[0]
         return out, total
@@ -397,12 +512,16 @@ def match_rows(con, query="", cols="f.id", limit=None, **flt):
 FACETS = {"ext": "f.ext", "plugin": "coalesce(f.plugin,'-')", "status": "f.status", "dir": "f.dir",
           "year": "strftime('%Y', f.mtime, 'unixepoch', 'localtime')",
           "month": "strftime('%Y-%m', f.mtime, 'unixepoch', 'localtime')",
-          "tag": "t.name"}  # flat per-tag counts; use tags.tree() for the rolled-up hierarchy
+          "tag": "t.name",  # flat per-tag counts; use tags.tree() for the rolled-up hierarchy
+          "keyword": None}  # per-keyword counts (keywords.top; no size)
 
 
 def facets(con, query="", *, by="ext", limit=30, depth=None, **flt):
     """Aggregate matches: [{key, count, size}] sorted by count. by=dir with depth=N groups
     by the first N path components."""
+    if by == "keyword":
+        from . import keywords
+        return keywords.top(con, query, limit=limit, **flt)
     b = _build(con, query, **flt)
     key = FACETS[by]
     kargs = []

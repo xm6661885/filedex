@@ -1,0 +1,61 @@
+/* Extra motion layered on top of the base styles. Everything here is disabled by the
+   prefers-reduced-motion rule in base.css. Only transform/opacity are animated (cheap to composite). */
+@keyframes pop { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: none; } }
+@keyframes popdown { from { opacity: 0; transform: translateY(-4px) scale(.96); } to { opacity: 1; transform: none; } }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+@keyframes rowin { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: none; } }
+@keyframes pulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.03); } }
+@keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
+@keyframes shimmer { from { background-position: -200% 0; } to { background-position: 200% 0; } }
+
+/* staggered entry for grid cards / list rows (--i is capped at 24 in FileGrid) */
+.fc { animation: pop .32s var(--ease) both; animation-delay: calc(var(--i, 0) * 18ms); }
+.fc:hover { transform: translateY(-2px); }
+.fc:active { transform: translateY(0) scale(.99); }
+.fr { animation: rowin .24s var(--ease) both; animation-delay: calc(var(--i, 0) * 12ms); }
+
+/* thumbnails: shimmer while loading, fade + slight zoom in, zoom on card hover */
+.thumb:not(.none):not(.ok) { background: linear-gradient(90deg, var(--bg-2) 0%, var(--surface-2) 50%, var(--bg-2) 100%); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+.thumb img { opacity: 0; transform: scale(1.04); transition: opacity .3s var(--ease), transform .4s var(--ease); }
+.thumb.ok img { opacity: 1; transform: none; }
+.fc:hover .thumb.ok img { transform: scale(1.05); }
+.thumb .play { transition: transform .2s var(--ease); }
+.fc:hover .thumb .play { transform: scale(1.15); }
+
+/* buttons: press feedback */
+.btn:active:not(:disabled), .iconbtn:active:not(:disabled), .chip-btn:active { transform: scale(.95); }
+.iconbtn, .chip-btn { transition: background .15s, color .15s, border-color .15s, transform .12s; }
+.ckb, .fc-edit { transition: opacity .15s, transform .15s var(--ease), background .15s; }
+.fc:hover .ckb, .fc:hover .fc-edit { transform: scale(1.04); }
+.fc.sel .ckb { animation: pulse .25s var(--ease); }
+
+/* nav / sidebar items */
+.nav-it { transition: background .15s, box-shadow .2s, transform .15s var(--ease); }
+.nav-it:hover { transform: translateX(2px); }
+.tw.dz-inside, .tw.dz-files { transition: background .12s; }
+
+/* modals, menus, popovers */
+.modal-in { animation: pop .22s var(--ease) both; }
+.ctx, .tagin-list { animation: popdown .14s var(--ease) both; transform-origin: top left; }
+.toast { animation: rise .28s var(--ease) both; }
+.uppanel { animation: rise .3s var(--ease) both; }
+.drop { animation: fadein .15s both; }
+.drop-in { animation: pop .22s var(--ease) both, pulse 1.6s ease-in-out .25s infinite; }
+.drop-in .ic { animation: bob 1.2s ease-in-out infinite; }
+
+/* page sections: cards and facets rise in sequence */
+.page > .card, .page > .facets { animation: rise .3s var(--ease) both; }
+.page > :nth-child(2) { animation-delay: .04s; }
+.page > :nth-child(3) { animation-delay: .08s; }
+.page > :nth-child(4) { animation-delay: .12s; }
+.card { transition: box-shadow .2s; }
+.card:hover { box-shadow: var(--shadow-2); }
+
+/* preview media scales in */
+.pv-media, .pv-text, .pv-frame { animation: pop .3s var(--ease) both; }
+.pv-info { animation: slidein .28s var(--ease) .05s both; }
+
+/* inputs: focus glow, search bar lift */
+.search:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); transition: border-color .15s, box-shadow .2s; }
+.tabs button:hover { color: var(--text); }
+.bar i { transition: width .3s var(--ease); }

@@ -15,8 +15,9 @@ import datetime, json, os, re, time
 from . import db, llm, util
 
 NON_RULE_SOURCES = ("manual", "import", "llm")
-RULE_FILTER_KEYS = ("ext", "not_ext", "under", "exclude", "tag", "not_tag", "plugin", "status",
-                    "min_size", "max_size", "after", "before", "regex", "field", "tagged", "has_content", "category")
+RULE_FILTER_KEYS = ("ext", "not_ext", "under", "exclude", "tag", "not_tag", "direct", "plugin", "status",
+                    "min_size", "max_size", "after", "before", "regex", "field", "tagged", "has_content", "category",
+                    "keyword")
 _PH = re.compile(r"\{(\w+)\}")
 
 
@@ -94,7 +95,7 @@ def prune(con):
     """Drop unpinned tags that have no files and no children (bottom-up)."""
     total = 0
     while True:
-        n = con.execute("DELETE FROM tags WHERE pinned=0 AND NOT EXISTS(SELECT 1 FROM file_tags ft "
+        n = con.execute("DELETE FROM tags WHERE pinned=0 AND fav=0 AND NOT EXISTS(SELECT 1 FROM file_tags ft "
                         "WHERE ft.tag_id=tags.id) AND NOT EXISTS(SELECT 1 FROM tags c WHERE c.parent_id=tags.id)"
                         ).rowcount
         total += n
@@ -103,8 +104,8 @@ def prune(con):
 
 
 def _row(r):
-    return {k: r[k] for k in ("id", "name", "color", "icon", "description", "pinned")} | {
-        "label": r["name"].rsplit("/", 1)[-1]}
+    return {k: r[k] for k in ("id", "name", "color", "icon", "description", "pinned", "ord", "fav")} | {
+        "hidden": bool(r["hidden"]), "label": r["name"].rsplit("/", 1)[-1]}
 
 
 def tree(con, parent=None, query="", **flt):
@@ -116,7 +117,7 @@ def tree(con, parent=None, query="", **flt):
     if parent:
         pid = idx.id(parent)
         if pid is None:
-            raise KeyError(f"标签不存在: {parent}")
+            raise KeyError(f"Tag not found: {parent}")
     kids = idx.children.get(pid, [])
     owner = {d: k for k in kids for d in idx.subtree(k)}
     counts = {}
@@ -124,14 +125,26 @@ def tree(con, parent=None, query="", **flt):
     w = " AND ".join(b["where"])
     if owner:
         values = ",".join(f"({d},{k})" for d, k in owner.items())
-        sql = (f"WITH o(d,c) AS (VALUES {values}) SELECT c, count(*), coalesce(sum(sz),0) FROM ("
-               f"SELECT DISTINCT o.c AS c, f.id AS id, f.size AS sz {b['frm']} "
-               f"JOIN file_tags ft ON ft.file_id=f.id JOIN o ON o.d=ft.tag_id {'WHERE ' + w if w else ''}) GROUP BY c")
-        counts = {r[0]: (r[1], r[2]) for r in con.execute(sql, b["args"])}
+        own = (f"SELECT o.c AS c, f.id AS id, f.size AS sz {b['frm']} "
+               f"JOIN file_tags ft ON ft.file_id=f.id JOIN o ON o.d=ft.tag_id {'WHERE ' + w if w else ''}")
+        args = list(b["args"])
+        # files inside a folder carrying the child tag (or a descendant) count for it too
+        ranges = [(p + "/", p + "0", owner[t]) for p, t in con.execute(
+            "SELECT DISTINCT d.path, ft.tag_id FROM file_tags ft JOIN files d ON d.id=ft.file_id "
+            f"WHERE d.is_dir=1 AND d.trashed IS NULL AND ft.tag_id IN ({db._ids(owner)})")]
+        if ranges:
+            rv = ",".join("(?,?,%d)" % c for _, _, c in ranges)
+            own += (f" UNION SELECT r.c, f.id, f.size {b['frm']} JOIN r ON f.path>=r.lo AND f.path<r.hi "
+                    f"{'WHERE ' + w if w else ''}")
+            args = [x for lo, hi, _ in ranges for x in (lo, hi)] + args + b["args"]
+        sql = (f"WITH o(d,c) AS (VALUES {values}){', r(lo,hi,c) AS (VALUES ' + rv + ')' if ranges else ''} "
+               f"SELECT c, count(*), coalesce(sum(sz),0) FROM ({own}) GROUP BY c")
+        counts = {r[0]: (r[1], r[2]) for r in con.execute(sql, args)}
     meta = {r["id"]: r for r in con.execute(f"SELECT * FROM tags WHERE id IN ({db._ids(kids + ([pid] if pid else []))})")}
     children = [{**_row(meta[k]), "count": counts.get(k, (0, 0))[0], "size": counts.get(k, (0, 0))[1],
                  "has_children": bool(idx.children.get(k))} for k in kids]
-    children.sort(key=lambda c: (-c["count"], c["name"].lower()))
+    # manual order first (ord>0, set by dragging), the rest by count
+    children.sort(key=lambda c: (c["ord"] == 0, c["ord"], -c["count"], c["name"].lower()))
 
     def count(**extra):
         bb = db._build(con, query, **{**flt, **extra})
@@ -143,9 +156,8 @@ def tree(con, parent=None, query="", **flt):
     if pid:
         tags_f = list(flt.get("tags") or []) + [idx.by_id[pid][0]]
         out["total"] = count(tags=tags_f)
-        bb = db._build(con, query, **flt)
-        ww = " AND ".join(bb["where"] + [f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id={pid})"])
-        out["direct"] = con.execute(f"SELECT count(*) {bb['frm']} WHERE {ww}", bb["args"]).fetchone()[0]
+        # files carrying the tag itself but none of its sub-tags
+        out["direct"] = count(direct=list(flt.get("direct") or []) + [idx.by_id[pid][0]])
     else:
         out["total"] = count()
         out["untagged"] = count(tagged=False)
@@ -158,25 +170,77 @@ def _crumbs(name):
 
 
 def listing(con, prefix="", limit=200):
-    """Flat list for autocomplete: [{name, count, pinned}] (count = direct links)."""
+    """Flat list for autocomplete: [{name, count, pinned, fav}] (count = direct links;
+    fav = favorites position, 0 = not a favorite)."""
     like = db._esc(prefix)[1:] if prefix else "%"
-    rows = con.execute("SELECT t.name, t.pinned, (SELECT count(DISTINCT file_id) FROM file_tags ft JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND ft.tag_id=t.id) n "
+    rows = con.execute("SELECT t.name, t.pinned, (SELECT count(DISTINCT file_id) FROM file_tags ft JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND ft.tag_id=t.id) n, t.fav "
                        "FROM tags t WHERE t.name LIKE ? ESCAPE '\\' OR t.name LIKE ? ESCAPE '\\' "
                        "ORDER BY n DESC, t.name LIMIT ?", (like, "%/" + like, int(limit))).fetchall()
-    return [{"name": r[0], "pinned": bool(r[1]), "count": r[2]} for r in rows]
+    return [{"name": r[0], "pinned": bool(r[1]), "count": r[2], "fav": r[3]} for r in rows]
+
+
+def favorites(con):
+    """Favorite tags in their saved order: [{name, count, color}]. The edit page offers
+    them first."""
+    return [{"name": r[0], "color": r[1], "count": r[2]} for r in con.execute(
+        "SELECT t.name, t.color, (SELECT count(DISTINCT file_id) FROM file_tags ft JOIN files f ON f.id=ft.file_id "
+        "WHERE f.trashed IS NULL AND ft.tag_id=t.id) FROM tags t WHERE t.fav>0 ORDER BY t.fav, t.name")]
+
+
+def set_favorites(con, names):
+    """Replace the favorites list with `names` in this order (missing tags are created)."""
+    cache, ids = {}, []
+    for n in names:
+        tid = ensure(con, n, _cache=cache)
+        if tid not in ids:
+            ids.append(tid)
+    con.execute("UPDATE tags SET fav=0 WHERE fav>0")
+    con.executemany("UPDATE tags SET fav=? WHERE id=?", [(i + 1, t) for i, t in enumerate(ids)])
+    prune(con)
+    return [f["name"] for f in favorites(con)]
 
 
 def set_meta(con, name, **kw):
-    """color/icon/description/pinned. Setting any metadata pins the tag (keeps it when empty)."""
+    """color/icon/description/pinned/hidden. Setting any metadata pins the tag (keeps it when empty)."""
     tid = ensure(con, name, pinned=True)
-    allowed = {k: kw[k] for k in ("color", "icon", "description", "pinned") if k in kw}
+    allowed = {k: kw[k] for k in ("color", "icon", "description", "pinned", "hidden") if k in kw}
     if "color" in allowed and allowed["color"] and not re.fullmatch(r"#[0-9a-fA-F]{3,8}", str(allowed["color"])):
-        raise ValueError("color 须为 #RRGGBB")
+        raise ValueError("color must be #RRGGBB")
     for k, v in allowed.items():
-        con.execute(f"UPDATE tags SET {k}=? WHERE id=?", (int(bool(v)) if k == "pinned" else (v or None), tid))
+        con.execute(f"UPDATE tags SET {k}=? WHERE id=?", (int(bool(v)) if k in ("pinned", "hidden") else (v or None), tid))
     if not allowed.get("pinned", True):
         prune(con)
     return tid
+
+
+def reorder(con, names):
+    """Manual sibling order: names (same parent) get ord 1..n in the given order; other
+    siblings go back to count order. Returns the parent name ('' = top level)."""
+    idx = db.tag_index(con)
+    ids = []
+    for n in names:
+        tid = idx.id(n)
+        if tid is None:
+            raise KeyError(f"Tag not found: {n}")
+        ids.append(tid)
+    parents = {idx.by_id[i][1] for i in ids}
+    if len(parents) > 1:
+        raise ValueError("Can only reorder tags under the same parent")
+    par = parents.pop() if parents else None
+    con.execute("UPDATE tags SET ord=0 WHERE parent_id IS ?", (par,))
+    con.executemany("UPDATE tags SET ord=? WHERE id=?", [(i + 1, t) for i, t in enumerate(ids)])
+    return idx.by_id[par][0] if par else ""
+
+
+def move(con, name, parent):
+    """Make `name` a child of `parent` ('' = top level), keeping its label. Merges if the
+    target exists (same as rename)."""
+    name = db.norm_tag(name)
+    label = name.rsplit("/", 1)[-1]
+    new = db.norm_tag(parent + "/" + label) if parent else label
+    if new.lower() != name.lower():
+        rename(con, name, new)
+    return new
 
 
 def _replace_prefix(s, old, new):
@@ -194,10 +258,10 @@ def rename(con, old, new):
     idx = db.tag_index(con)
     oid = idx.id(old)
     if oid is None:
-        raise KeyError(f"标签不存在: {old}")
+        raise KeyError(f"Tag not found: {old}")
     old = idx.by_id[oid][0]
     if new.lower().startswith(old.lower() + "/"):
-        raise ValueError("不能移动到自己的子标签下")
+        raise ValueError("Cannot move a tag under its own sub-tag")
     _rename(con, oid, old, new)
     for r in con.execute("SELECT id, tags, filters FROM rules").fetchall():
         tg = [_replace_prefix(t, old, new) for t in json.loads(r[1])]
@@ -232,8 +296,9 @@ def _rename(con, oid, old, new):
     con.execute("DELETE FROM file_tags WHERE tag_id=?", (oid,))
     con.execute("UPDATE tags SET pinned=max(pinned,(SELECT pinned FROM tags WHERE id=?)), "
                 "color=coalesce(color,(SELECT color FROM tags WHERE id=?)), icon=coalesce(icon,(SELECT icon FROM tags WHERE id=?)), "
-                "description=coalesce(description,(SELECT description FROM tags WHERE id=?)) WHERE id=?",
-                (oid, oid, oid, oid, tid))
+                "description=coalesce(description,(SELECT description FROM tags WHERE id=?)), "
+                "fav=CASE WHEN fav>0 THEN fav ELSE (SELECT fav FROM tags WHERE id=?) END WHERE id=?",
+                (oid, oid, oid, oid, oid, tid))
     con.execute("DELETE FROM tags WHERE id=?", (oid,))
 
 
@@ -242,7 +307,7 @@ def delete(con, name):
     idx = db.tag_index(con)
     tid = idx.id(name)
     if tid is None:
-        raise KeyError(f"标签不存在: {name}")
+        raise KeyError(f"Tag not found: {name}")
     full = idx.by_id[tid][0]
     ids = idx.subtree(tid)
     n = con.execute(f"SELECT count(DISTINCT file_id) FROM file_tags WHERE tag_id IN ({db._ids(ids)})").fetchone()[0]
@@ -263,7 +328,7 @@ def bulk(con, query="", filters=None, add_tags=(), remove_tags=(), cap=20000):
     flt = util.search_filters(filters or {})
     ids = [r[0] for r in db.match_rows(con, query, "f.id", limit=cap + 1, **flt)]
     if len(ids) > cap:
-        raise ValueError(f"匹配超过 {cap} 个文件，请缩小范围")
+        raise ValueError(f"More than {cap} files match; narrow the filter")
     added = add(con, ids, add_tags) if add_tags else 0
     rem = remove(con, ids, remove_tags) if remove_tags else {"removed": 0, "kept_by_rules": 0}
     return {"files": len(ids), "added": added, **rem}
@@ -271,8 +336,8 @@ def bulk(con, query="", filters=None, add_tags=(), remove_tags=(), cap=20000):
 
 # ---------------------------------------------------------------- rules
 PLACEHOLDERS = ("name", "stem", "ext", "parent", "dir", "year", "month")
-PLACEHOLDER_HELP = ("{1}..{9} = base 下第 N 层文件夹名，{dir} = base 下的整段相对目录，{parent} = 所在文件夹名，"
-                    "{name} {stem} {ext} = 文件名/去后缀名/后缀，{year} {month} = 修改时间")
+PLACEHOLDER_HELP = ("{1}..{9} = Nth folder name below base, {dir} = full relative dir below base, {parent} = containing folder, "
+                    "{name} {stem} {ext} = file name/name without extension/extension, {year} {month} = mtime")
 
 
 def _rule_dict(r):
@@ -293,13 +358,13 @@ def rules_list(con):
 def _clean_rule(con, data):
     name = str(data.get("name") or "").strip()[:120]
     if not name:
-        raise ValueError("规则名不能为空")
+        raise ValueError("Rule name is required")
     raw_f = data.get("filters") or {}
     if not isinstance(raw_f, dict):
-        raise ValueError("filters 必须是对象")
+        raise ValueError("filters must be an object")
     unknown = set(raw_f) - set(RULE_FILTER_KEYS)
     if unknown:
-        raise ValueError(f"未知筛选项: {', '.join(sorted(unknown))}")
+        raise ValueError(f"Unknown filters: {', '.join(sorted(unknown))}")
     filters = {k: v for k, v in raw_f.items() if v not in (None, "", [], False)}
     if "under" in filters:  # store absolute paths so the rule doesn't depend on cwd
         filters["under"] = [os.path.abspath(os.path.expanduser(u)) for u in util.as_list(filters["under"])]
@@ -310,18 +375,18 @@ def _clean_rule(con, data):
             continue
         for ph in _PH.findall(t):
             if ph not in PLACEHOLDERS and not (ph.isdigit() and 1 <= int(ph) <= 9):
-                raise ValueError(f"未知占位符 {{{ph}}}（{PLACEHOLDER_HELP}）")
+                raise ValueError(f"Unknown placeholder {{{ph}}} ({PLACEHOLDER_HELP})")
         tg.append(db.norm_tag(t))
     if not tg:
-        raise ValueError("规则至少要有一个标签")
+        raise ValueError("A rule needs at least one tag")
     query = str(data.get("query") or "").strip()
     flt = util.search_filters(filters)  # validates sizes/times
     narrowing = ("ext", "under", "tag", "not_tag", "plugin", "regex", "min_size", "max_size", "after", "before",
-                 "status", "exclude", "tagged", "has_content", "not_ext", "category")
+                 "status", "exclude", "tagged", "has_content", "not_ext", "category", "keyword")
     if not query and not any(k in filters for k in narrowing):
-        raise ValueError("规则需要搜索词或至少一个筛选条件（否则会匹配所有文件）")
+        raise ValueError("A rule needs a query or at least one filter (otherwise it matches every file)")
     if any(ph.isdigit() or ph == "dir" for t in tg for ph in _PH.findall(t)) and not filters.get("under"):
-        raise ValueError("{1}..{9} / {dir} 相对于 under 的第一个目录，需要设置 under")
+        raise ValueError("{1}..{9} / {dir} are relative to the first under directory; set under")
     db.match_rows(con, query, "f.id", limit=1, **flt)  # syntax check
     return {"name": name, "query": query, "filters": filters, "tags": tg,
             "enabled": bool(data.get("enabled", True))}
@@ -335,7 +400,7 @@ def save_rule(con, data):
         n = con.execute("UPDATE rules SET name=?, query=?, filters=?, tags=?, enabled=? WHERE id=?",
                         (r["name"], r["query"], fj, tj, int(r["enabled"]), int(data["id"]))).rowcount
         if not n:
-            raise KeyError("规则不存在")
+            raise KeyError("Rule not found")
         return int(data["id"])
     ord_ = data.get("ord")
     if ord_ is None:
@@ -452,22 +517,20 @@ def run_rules(con, ids=None):
 
 
 # ---------------------------------------------------------------- LLM suggestions
-SUGGEST_PROMPT = """你在为个人文件库打标签。标签是用 / 分隔的层级路径，第一段是维度，例如：
-人物/<人名或角色>  主题/<话题>/<子话题>  来源/<平台或渠道>  项目/<项目名>  类型/<内容语义类型>  机构/<单位>  时间/<事件或时期>  状态/<处理状态>
-规则：
-- 优先复用已有标签（见下），确有必要时才新建；可以新建维度，但要克制。
-- 不要重复文件格式、扩展名、所在大类文件夹或年份月份这类可从元数据得到的信息。
-- 只给出有把握的标签，最多 {max_tags} 个；没有合适的就输出 []。
-- 只输出一个 JSON 字符串数组，不要解释。
+from .config import DEFAULT as _DEFAULT
+SUGGEST_PROMPT = _DEFAULT["suggest"]["prompt"]  # cfg.suggest.prompt overrides; placeholders below
 
-已有标签（按使用次数）：
-{vocab}
 
-文件：{path}
-大小：{size}  修改时间：{mtime}{origin}
-已有的标签：{have}
-索引内容（可能是摘要、描述或全文节选）：
-{body}"""
+SUGGEST_PLACEHOLDERS = ("max_tags", "vocab", "path", "name", "size", "mtime", "origin", "have", "body")
+
+
+def render_prompt(tpl, values):
+    """Fill {placeholder}s by plain replacement (other braces in a user prompt stay as is).
+    Without {body} the content is appended, so a short custom prompt still sees the file."""
+    out = tpl
+    for k in SUGGEST_PLACEHOLDERS:
+        out = out.replace("{" + k + "}", str(values.get(k, "")))
+    return out if "{body}" in tpl else out + "\n\n文件：" + str(values["path"]) + "\n" + str(values["body"])
 
 
 def _vocab(con, n=150):
@@ -522,11 +585,11 @@ def suggest(cfg, fids, log=None, cancel=None):
             if not r:
                 continue
             have = [t["tag"] for t in db.file_tags(con, [r["id"]]).get(r["id"], [])]
-            prompt = SUGGEST_PROMPT.format(
-                max_tags=max_tags, vocab=vocab, path=r["path"], size=util.human(r["size"]),
-                mtime=datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d"),
-                origin=f"\n原始位置：{r['origin']}" if r["origin"] and r["origin"] != r["path"] else "",
-                have=", ".join(have) or "无", body=(r["body"] or "（无）")[:int(scfg.get("body_chars") or 3000)])
+            prompt = render_prompt(scfg.get("prompt") or SUGGEST_PROMPT, {
+                "max_tags": max_tags, "vocab": vocab, "path": r["path"], "name": os.path.basename(r["path"]),
+                "size": util.human(r["size"]), "mtime": datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d"),
+                "origin": f"\n原始位置：{r['origin']}" if r["origin"] and r["origin"] != r["path"] else "",
+                "have": ", ".join(have) or "无", "body": (r["body"] or "（无）")[:int(scfg.get("body_chars") or 3000)]})
             try:
                 text = llm.chat(settings, prompt, max_tokens=int(scfg.get("max_output_tokens") or 400))
             except Exception as e:
@@ -542,7 +605,7 @@ def suggest(cfg, fids, log=None, cancel=None):
             con.commit()
             stats["files"] += 1
             stats["suggested"] += con.total_changes - before
-            if log: log(f"[suggest] {r['path']} -> {', '.join(names) or '(无)'}")
+            if log: log(f"[suggest] {r['path']} -> {', '.join(names) or '(none)'}")
     finally:
         con.close()
     return stats
@@ -575,7 +638,7 @@ def resolve_suggestions(con, accept, file_id=None, tags=None):
         names = [db.norm_tag(t) for t in tags]
         where.append(f"tag IN ({','.join('?' * len(names))})"); args += names
     if file_id is None and not tags:
-        raise ValueError("需要 file_id 或 tags")
+        raise ValueError("file_id or tags is required")
     rows = con.execute(f"SELECT file_id, tag FROM tag_suggestions WHERE {' AND '.join(where)}", args).fetchall()
     if accept:
         by_tag = {}
@@ -600,8 +663,8 @@ def suggest_candidates(con, limit=50, untagged_only=True):
 # ---------------------------------------------------------------- export / import / backup
 def export(con):
     """Everything that can't be recomputed: tag metadata, non-rule links (by path+origin), rules."""
-    meta = [dict(r) for r in con.execute("SELECT name, color, icon, description, pinned FROM tags "
-                                         "WHERE pinned=1 OR color IS NOT NULL OR icon IS NOT NULL OR description IS NOT NULL")]
+    meta = [dict(r) for r in con.execute("SELECT name, color, icon, description, pinned, ord, hidden, fav FROM tags "
+                                         "WHERE pinned=1 OR ord>0 OR hidden=1 OR fav>0 OR color IS NOT NULL OR icon IS NOT NULL OR description IS NOT NULL")]
     files = {}
     for r in con.execute("SELECT f.path, f.origin, t.name, ft.source FROM file_tags ft JOIN files f ON f.id=ft.file_id "
                          "JOIN tags t ON t.id=ft.tag_id WHERE ft.source NOT LIKE 'rule:%' ORDER BY f.path"):
@@ -615,9 +678,12 @@ def export(con):
 def import_(con, data, with_rules=True):
     """Merge an export. Files are matched by current path, then by origin."""
     if data.get("format") != "filedex-tags":
-        raise ValueError("不是 filedex 标签导出文件")
+        raise ValueError("Not a filedex tag export file")
     for t in data.get("tags", []):
-        set_meta(con, t["name"], **{k: t.get(k) for k in ("color", "icon", "description", "pinned")})
+        set_meta(con, t["name"], **{k: t.get(k) for k in ("color", "icon", "description", "pinned", "hidden") if k in t})
+        for k in ("ord", "fav"):
+            if t.get(k):
+                con.execute(f"UPDATE tags SET {k}=? WHERE name=?", (int(t[k]), db.norm_tag(t["name"])))
     linked = missing = 0
     for e in data.get("files", []):
         r = con.execute("SELECT id FROM files WHERE path=?", (e["path"],)).fetchone()

@@ -34,6 +34,43 @@ def drop_tree(con, path):
         drop_rows(con, ids)
 
 
+def reset_keywords(con, fid):
+    """The body of `fid` changed: generated keywords are stale (manual ones stay)."""
+    if con.execute("UPDATE files SET kw_status=NULL, kw_error=NULL WHERE id=? AND coalesce(kw_status,'')!='manual'", (fid,)).rowcount:
+        con.execute("UPDATE fts SET kw='' WHERE rowid=? AND kw!=''", (fid,))
+
+
+REQUEUE_SCOPES = ("errors", "incomplete", "all")
+
+
+def requeue(cfg, con, scope, plugin=None, dry_run=False):
+    """Mark files for extraction again (caller holds the bulk lock and commits).
+    errors = status error; incomplete = 'done' rows whose plugin says the stored body is a
+    failed result (e.g. image_llm rows with only EXIF lines); all = everything not edited
+    manually. plugin narrows to one extractor. Returns the number of rows."""
+    if scope not in REQUEUE_SCOPES:
+        raise ValueError("scope must be " + "/".join(REQUEUE_SCOPES))
+    base, args = "f.trashed IS NULL AND f.is_dir=0", []
+    if plugin:
+        base += " AND f.plugin=?"; args.append(plugin)
+    if scope != "incomplete":
+        where = base + (" AND f.status='error'" if scope == "errors" else " AND f.status!='manual' AND f.plugin IS NOT NULL")
+        n = con.execute(f"SELECT count(*) FROM files f WHERE {where}", args).fetchone()[0]
+        if not dry_run:
+            con.execute(f"UPDATE files SET status='pending', error=NULL WHERE id IN (SELECT f.id FROM files f WHERE {where})", args)
+        return n
+    found = plugins.discover(cfg)[0]
+    ids = []
+    for r in con.execute(f"SELECT f.id, f.plugin, fts.body FROM files f JOIN fts ON fts.rowid=f.id WHERE {base} AND f.status='done'", args):
+        p = found.get(r["plugin"])
+        if p and p.incomplete(r["body"]):
+            ids.append(r["id"])
+    if not dry_run:
+        for i in range(0, len(ids), 500):
+            con.execute(f"UPDATE files SET status='pending', error=NULL WHERE id IN ({db._ids(ids[i:i + 500])})")
+    return len(ids)
+
+
 class Indexer:
     def __init__(self, cfg, log=None):
         self.cfg = cfg
@@ -111,7 +148,7 @@ class Indexer:
     # ---------- phase 1
     def scan(self, con):
         if not os.path.isdir(os.path.expanduser(self.cfg["storage"]["root"])):
-            raise FileNotFoundError("存储目录不存在，扫描已取消")
+            raise FileNotFoundError("Storage root does not exist; scan cancelled")
         gen = int(db.get_meta(con, "generation", "0")) + 1
         db.set_meta(con, "scan_state", "scanning")
         db.set_meta(con, "last_scan_start", time.time())
@@ -149,8 +186,9 @@ class Indexer:
                     if not is_dir:
                         con.execute("INSERT OR IGNORE INTO scan_new VALUES(?)", (fid,))
                 elif stt in ("pending", "skip"):
-                    # content stale/irrelevant: clear body now, extract later
-                    con.execute("UPDATE fts SET body='' WHERE rowid=? AND body!=''", (fid,))
+                    # content stale/irrelevant: clear body (and generated keywords) now, extract later
+                    if con.execute("UPDATE fts SET body='' WHERE rowid=? AND body!=''", (fid,)).rowcount:
+                        reset_keywords(con, fid)
             con.commit()
             batch.clear()
 
@@ -216,10 +254,10 @@ class Indexer:
         """Give `new` the content (if still valid) and tags of `old`. move=True takes them
         (old row is about to be deleted); move=False copies (library copy import)."""
         if old["status"] == "manual" or (old["status"] == "done" and old["plugin"] == new["plugin"]):
-            body = con.execute("SELECT body FROM fts WHERE rowid=?", (old["id"],)).fetchone()
-            con.execute("UPDATE fts SET body=? WHERE rowid=?", (body[0] if body else "", new["id"]))
-            con.execute("UPDATE files SET status=?, error=NULL, indexed_at=? WHERE id=?",
-                        (old["status"], old["indexed_at"], new["id"]))
+            body = con.execute("SELECT body, kw FROM fts WHERE rowid=?", (old["id"],)).fetchone()
+            con.execute("UPDATE fts SET body=?, kw=? WHERE rowid=?", (body[0] if body else "", body[1] if body else "", new["id"]))
+            con.execute("UPDATE files SET status=?, error=NULL, indexed_at=?, kw_status=(SELECT kw_status FROM files WHERE id=?) WHERE id=?",
+                        (old["status"], old["indexed_at"], old["id"], new["id"]))
         if old["origin"] and not new["origin"]:
             con.execute("UPDATE files SET origin=? WHERE id=?", (old["origin"], new["id"]))
         if move:
@@ -284,7 +322,7 @@ class Indexer:
             for r in rows:
                 p = new + r["path"][len(old):]
                 if con.execute("SELECT 1 FROM files WHERE path=? AND id!=?", (p, r["id"])).fetchone():
-                    raise FileExistsError("目标路径已有索引记录")
+                    raise FileExistsError("Target path is already indexed")
                 con.execute("UPDATE files SET path=?, dir=?, name=?, ext=CASE WHEN is_dir=0 THEN ? ELSE '' END, seen=? WHERE id=?",
                             (p, os.path.dirname(p), os.path.basename(p), self._ext(p), gen, r["id"]))
                 con.execute("UPDATE fts SET path=?, name=? WHERE rowid=?", (p, os.path.basename(p), r["id"]))
@@ -300,9 +338,11 @@ class Indexer:
             if txt and cap and len(txt) > cap:
                 txt = txt[:cap]
             if self.trace:
-                pv = " ".join((txt or "").split())[:160]
+                pv = " ".join((txt or "").split())[:160].encode("utf-8", "replace").decode()
                 self.trace(f"[{pname}] {path} ({len(txt or '')} chars) {pv}")
-            return fid, "done", txt or "", None
+            # lone surrogates (e.g. a split emoji from a plugin/LLM) can't be stored as UTF-8
+            txt = (txt or "").encode("utf-8", "replace").decode("utf-8")
+            return fid, "done", txt, None
         except Exception as e:  # plugin failure must not kill the run
             err = f"{type(e).__name__}: {e}"[:500]
             if self.trace:
@@ -334,15 +374,20 @@ class Indexer:
         last_id = 9223372036854775807 if order == "new" else 0
         results = []
         last_commit = [time.time()]
+        q = ",".join("?" * len(statuses))
 
         def commit():
             last_commit[0] = time.time()
-            for fid, st, body, err in results:
-                # a user may have edited the row manually while it was being extracted
-                con.execute("UPDATE fts SET body=? WHERE rowid=? AND "
-                            "(SELECT status FROM files WHERE id=?)!='manual'", (body, fid, fid))
-                con.execute("UPDATE files SET status=?, error=?, indexed_at=? WHERE id=? AND status!='manual'",
-                            (st, err, time.time(), fid))
+            for (fid, st, body, err), (path, mtime) in results:
+                # skip rows that changed meanwhile: edited manually, or content replaced. Extraction
+                # runs without the bulk lock, so uploads/organize/rename may happen alongside it;
+                # a move keeps id and mtime, so its result still applies.
+                # an error after a move is likely the move itself (file gone mid-read): stays pending
+                if con.execute(f"UPDATE files SET status=?, error=?, indexed_at=? WHERE id=? AND status IN ({q}) AND mtime=?"
+                               + (" AND path=?" if err else ""),
+                               (st, err, time.time(), fid, *statuses, mtime) + ((path,) if err else ())).rowcount:
+                    if con.execute("UPDATE fts SET body=? WHERE rowid=? AND body IS NOT ?", (body, fid, body)).rowcount:
+                        reset_keywords(con, fid)
             con.commit(); results.clear()
 
         ex = ThreadPoolExecutor(workers)
@@ -351,9 +396,8 @@ class Indexer:
             exhausted = False
             while not self.stop.is_set():
                 while not exhausted and len(inflight) < workers * 4:
-                    q = ",".join("?" * len(statuses))
                     rows = con.execute(
-                        f"SELECT id, path, plugin FROM files WHERE status IN ({q}) AND trashed IS NULL AND id{'<' if order == 'new' else '>'}? "
+                        f"SELECT id, path, plugin, mtime FROM files WHERE status IN ({q}) AND trashed IS NULL AND id{'<' if order == 'new' else '>'}? "
                         f"AND path>=? AND path<? AND plugin IS NOT NULL ORDER BY id {'DESC' if order == 'new' else 'ASC'} LIMIT ?",
                         (*statuses, last_id, storage_root + "/", storage_root + "0", workers * 8)).fetchall()
                     if not rows:
@@ -362,14 +406,16 @@ class Indexer:
                         last_id = r["id"]
                         if not self.in_scope(r["path"]) or r["plugin"] in bad or r["plugin"] not in self.plugins:
                             continue
-                        inflight.add(ex.submit(self._do, r["id"], r["path"], r["plugin"]))
+                        fut = ex.submit(self._do, r["id"], r["path"], r["plugin"])
+                        fut.row = (r["path"], r["mtime"])
+                        inflight.add(fut)
                         if limit and done + len(inflight) >= limit:
                             exhausted = True; break
                 if not inflight:
                     break
                 fin, inflight = wait(inflight, timeout=1, return_when=FIRST_COMPLETED)
                 for f in fin:
-                    res = f.result(); results.append(res)
+                    res = f.result(); results.append((res, f.row))
                     done += 1; errors += res[1] == "error"
                     if done % 500 == 0:
                         rate = done / max(time.time() - t0, 1e-6)
@@ -406,10 +452,10 @@ class Indexer:
         """Re-scan + re-extract one file now (clears a manual edit). Caller holds the lock."""
         path = os.path.abspath(path)
         if not self.in_scope(path):
-            raise ValueError("不在索引目录内或被排除")
+            raise ValueError("Outside the indexed root or excluded")
         st = os.stat(path, follow_symlinks=self.cfg.get("follow_symlinks", False))
         if not os.path.isfile(path):
-            raise ValueError("不是普通文件")
+            raise ValueError("Not a regular file")
         name = os.path.basename(path); ext = self._ext(name)
         pl = self.ext_map.get(ext); pname = pl.name if pl else None
         con = db.connect(self.cfg["db_path"])
@@ -422,8 +468,10 @@ class Indexer:
                 " status=excluded.status, error=NULL, seen=excluded.seen RETURNING id",
                 (path, os.path.dirname(path), name, ext, st.st_size, st.st_mtime, st.st_ctime,
                  pname, "pending" if pname else "skip", gen)).fetchone()[0]
+            kw = con.execute("SELECT kw FROM fts WHERE rowid=?", (fid,)).fetchone()
             con.execute("DELETE FROM fts WHERE rowid=?", (fid,))
-            con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,'')", (fid, name, path))
+            con.execute("INSERT INTO fts(rowid,name,path,body,kw) VALUES(?,?,?,'',?)", (fid, name, path, (kw[0] or "") if kw else ""))
+            reset_keywords(con, fid)
             con.commit()
             if not pname:
                 con.execute("UPDATE files SET indexed_at=? WHERE id=?", (time.time(), fid)); con.commit()
@@ -438,6 +486,7 @@ class Indexer:
         try:
             con.execute("UPDATE fts SET body=? WHERE rowid=?", (body, fid))
             con.execute("UPDATE files SET status=?, error=?, indexed_at=? WHERE id=?", (stt, err, time.time(), fid))
+            reset_keywords(con, fid)
             con.commit()
         finally:
             con.close()
@@ -470,9 +519,9 @@ class Indexer:
         Returns {"id", "unchanged"}."""
         path = os.path.abspath(path)
         if not os.path.isfile(path):
-            raise ValueError("文件不存在（不能为不存在的文件创建记录）")
+            raise ValueError("File does not exist (cannot create a record for it)")
         if not self.in_scope(path):
-            raise ValueError("文件被排除规则排除，扫描时会被删除")
+            raise ValueError("File is excluded by a rule and would be dropped by the next scan")
         st = os.stat(path); name = os.path.basename(path)
         con = db.connect(self.cfg["db_path"])
         try:
@@ -486,21 +535,28 @@ class Indexer:
                 " status='manual', error=NULL, indexed_at=excluded.indexed_at, seen=excluded.seen RETURNING id",
                 (path, os.path.dirname(path), name, self._ext(name), st.st_size, st.st_mtime, st.st_ctime,
                  time.time(), db.live_generation(con))).fetchone()[0]
+            kw = con.execute("SELECT kw FROM fts WHERE rowid=?", (fid,)).fetchone()
             con.execute("DELETE FROM fts WHERE rowid=?", (fid,))
-            con.execute("INSERT INTO fts(rowid,name,path,body) VALUES(?,?,?,?)", (fid, name, path, text))
+            con.execute("INSERT INTO fts(rowid,name,path,body,kw) VALUES(?,?,?,?,?)", (fid, name, path, text, (kw[0] or "") if kw else ""))
+            reset_keywords(con, fid)
             con.commit()
             return {"id": fid, "unchanged": False}
         finally:
             con.close()
 
-    def run(self, scan=True, extract=True, limit=None, retry_errors=False, order="old"):
+    def run(self, scan=True, extract=True, limit=None, retry_errors=False, order="old", keywords=True, on_scanned=None):
         con = db.connect(self.cfg["db_path"])
         summary = {}
         try:
             if scan:
                 summary.update(self.scan(con))
+            if on_scanned:
+                on_scanned()  # CLI drops the bulk lock here: extraction doesn't need it
             if extract and not self.stop.is_set():
                 summary.update(self.extract(con, limit=limit, retry_errors=retry_errors, order=order))
+            if extract and keywords and not self.stop.is_set():
+                from . import keywords as kw
+                summary.update(kw.run(self.cfg, con, limit=limit, stop=self.stop, log=self.log, trace=self.trace))
             if not self.stop.is_set():
                 summary.update(self.after_index(con))
             summary["seconds"] = round(time.time() - float(db.get_meta(con, "last_scan_start", time.time())), 1)

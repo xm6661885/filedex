@@ -1,0 +1,22 @@
+{
+  "name": "filedex-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@preact/signals": "2.11.3",
+    "pdfjs-dist": "5.4.394",
+    "preact": "10.29.8"
+  },
+  "devDependencies": {
+    "@babel/core": "7.28.5",
+    "@preact/preset-vite": "2.10.6",
+    "typescript": "5.9.3",
+    "vite": "8.3.2"
+  }
+}

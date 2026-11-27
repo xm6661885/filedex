@@ -14,7 +14,7 @@ def cmd_tag(a, cfg):
             rows = tags.listing(con, a.prefix or "", a.limit)
             if a.json: return out_json(rows)
             for r in rows:
-                print(f"{r['count']:>7}  {r['name']}{'  (pinned)' if r['pinned'] else ''}")
+                print(f"{r['count']:>7}  {r['name']}{'  (pinned)' if r['pinned'] else ''}{'  (favorite)' if r['fav'] else ''}")
             return
         flt = filters(a)
 
@@ -22,7 +22,7 @@ def cmd_tag(a, cfg):
             t = tags.tree(con, parent, " ".join(a.query), **flt)
             for c in t["children"]:
                 if c["count"] or a.all:
-                    print(f"{'  ' * depth}{c['label']}  ({c['count']}, {human(c['size'])})")
+                    print(f"{'  ' * depth}{c['label']}  ({c['count']}, {human(c['size'])}){'  [hidden]' if c['hidden'] else ''}")
                     if c["has_children"] and (a.depth is None or depth + 1 < a.depth):
                         walk(c["name"], depth + 1)
             return t
@@ -56,13 +56,40 @@ def cmd_tag(a, cfg):
         if a.not_tag: flt["not_tag"] = a.not_tag
         if a.fast: flt["fast"] = True
         if a.tagged: flt["tagged"] = a.tagged == "yes"
+        if a.direct: flt["direct"] = a.direct
         r = tags.bulk(con, " ".join(a.query), flt, a.add or [], a.remove or [], cap=a.cap)
         con.commit()
         print(json.dumps(r, ensure_ascii=False))
     elif act == "mv":
         tags.rename(con, a.old, a.new); con.commit(); print(f"{a.old} -> {a.new}")
+    elif act == "move":
+        new = tags.move(con, a.name, a.parent or ""); con.commit(); print(f"{a.name} -> {new}")
+    elif act == "order":
+        print(f"order under '{tags.reorder(con, a.names)}' set"); con.commit()
+    elif act in ("hide", "show-tag"):
+        for n in a.names:
+            tags.set_meta(con, n, hidden=act == "hide")
+        con.commit(); print("ok")
     elif act == "del":
         print(json.dumps(tags.delete(con, a.name), ensure_ascii=False)); con.commit()
+    elif act == "fav":
+        cur = [f["name"] for f in tags.favorites(con)]
+        if a.set is not None:
+            cur = a.set
+        for n in a.add or []:
+            n = db.norm_tag(n)
+            if n.lower() not in (c.lower() for c in cur):
+                cur.append(n)
+        drop = {db.norm_tag(n).lower() for n in a.remove or []}
+        cur = [c for c in cur if c.lower() not in drop]
+        if a.set is not None or a.add or a.remove:
+            tags.set_favorites(con, cur); con.commit()
+        rows = tags.favorites(con)
+        if a.json: return out_json(rows)
+        for i, r in enumerate(rows, 1):
+            print(f"{i:>3}. {r['name']}  ({r['count']})")
+        if not rows:
+            print("(no favorite tags)", file=sys.stderr)
     elif act == "meta":
         kw = {k: getattr(a, k) for k in ("color", "icon", "description") if getattr(a, k) is not None}
         if a.pin: kw["pinned"] = True
@@ -196,7 +223,18 @@ def register(sub, add_filters):
     s.add_argument("--cap", type=int, default=20000, help="refuse if more files match")
     s = ts.add_parser("mv", help="rename/move a tag subtree (merges if target exists; rules updated)")
     s.add_argument("old"); s.add_argument("new")
+    s = ts.add_parser("move", help="make a tag (with its subtree) a child of PARENT; omit PARENT for top level")
+    s.add_argument("name"); s.add_argument("parent", nargs="?")
+    s = ts.add_parser("order", help="manual order of sibling tags: filedex tag order A B C (others follow by count)")
+    s.add_argument("names", nargs="+")
+    s = ts.add_parser("hide", help="fold tags away in the web sidebar"); s.add_argument("names", nargs="+")
+    s = ts.add_parser("show-tag", help="undo hide"); s.add_argument("names", nargs="+")
     s = ts.add_parser("del", help="delete a tag and its sub-tags everywhere"); s.add_argument("name")
+    s = ts.add_parser("fav", help="favorite tags (offered first when tagging); no options = list")
+    s.add_argument("--add", action="append", metavar="TAG", help="append to the list")
+    s.add_argument("--remove", action="append", metavar="TAG")
+    s.add_argument("--set", nargs="*", metavar="TAG", help="replace the whole list in this order")
+    s.add_argument("--json", action="store_true")
     s = ts.add_parser("meta", help="set color/icon/description, pin (keep when empty)")
     s.add_argument("name"); s.add_argument("--color"); s.add_argument("--icon"); s.add_argument("--description")
     s.add_argument("--pin", action="store_true"); s.add_argument("--unpin", action="store_true")

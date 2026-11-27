@@ -23,7 +23,7 @@ def resolve(cfg, usage=None):
     name = usage.get("provider") or llm.get("default") or "default"
     prov = llm.get("providers", {}).get(name)
     if prov is None:
-        raise ValueError(f"LLM provider 不存在: {name}")
+        raise ValueError(f"LLM provider not found: {name}")
     out = {k: prov.get(k) for k in PROVIDER_KEYS}
     out["provider"] = name
     for k, v in usage.items():
@@ -42,10 +42,10 @@ def resolve(cfg, usage=None):
 def check(settings):
     """Error message if unusable, else None."""
     if not settings:
-        return "LLM 未配置"
+        return "LLM is not configured"
     missing = [k for k in ("base_url", "api_key", "model") if not settings.get(k)]
     if missing:
-        return f"LLM provider {settings.get('provider', '?')} 缺少 {'/'.join(missing)}（设置 → 模型服务）"
+        return f"LLM provider {settings.get('provider', '?')} is missing {'/'.join(missing)} (Settings → Models)"
 
 
 def check_cfg(cfg, usage=None):
@@ -68,13 +68,19 @@ def request(settings, payload, stream=False):
 def token_field(settings):
     f = settings.get("token_limit_param") or "max_tokens"
     if f not in ("max_tokens", "max_completion_tokens"):
-        raise ValueError("token_limit_param 只能是 max_tokens 或 max_completion_tokens")
+        raise ValueError("token_limit_param must be max_tokens or max_completion_tokens")
     return f
 
 
-def chat(settings, messages, max_tokens=600, **extra):
+class EmptyReply(RuntimeError):
+    """The model answered 200 OK with no text (overloaded free tier, reasoning used the whole
+    token budget, content filter...). Retried like a 5xx; never stored as a result."""
+
+
+def chat(settings, messages, max_tokens=600, allow_empty=False, **extra):
     """Non-streaming completion with retries. `messages` may be a str (one user turn).
-    Returns the assistant text (stripped)."""
+    Returns the assistant text (stripped). An empty reply is retried and then raises
+    EmptyReply unless allow_empty."""
     if isinstance(messages, str):
         messages = [{"role": "user", "content": messages}]
     msg = check(settings)
@@ -88,7 +94,16 @@ def chat(settings, messages, max_tokens=600, **extra):
         try:
             with request(settings, payload) as r:
                 data = json.load(r)
-            return (data["choices"][0]["message"]["content"] or "").strip()
+            choice = (data.get("choices") or [{}])[0]
+            text = ((choice.get("message") or {}).get("content") or "").strip()
+            if text or allow_empty:
+                return text
+            last = f"EmptyReply: model returned no text (finish_reason={choice.get('finish_reason')})"
+            if choice.get("finish_reason") == "length":
+                # reasoning models can spend the whole budget thinking: give the retry more room
+                f = token_field(settings)
+                payload[f] = min(int(payload[f]) * 2, 16000)
+                continue
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}: {e.read()[:200]!r}"
             if e.code not in (408, 409, 429) and e.code < 500:
@@ -96,4 +111,4 @@ def chat(settings, messages, max_tokens=600, **extra):
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
         time.sleep(2 ** attempt * 3)
-    raise RuntimeError(last)
+    raise (EmptyReply if last.startswith("EmptyReply") else RuntimeError)(last)
