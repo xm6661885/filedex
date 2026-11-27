@@ -98,7 +98,8 @@ Shared by `/api/search`, `/api/facets`, `/api/tags/tree`, rule `filters`, bulk t
 ## Search & files
 
 ### `GET /api/search`
-Params: filters + `sort` (`rank` · `mtime` · `mtime_asc` · `size` · `size_asc` · `name` ·
+Params: filters + `mode` (`text` default · `semantic` · `hybrid`; empty `q` falls back to `text`),
+`sort` (`rank` · `mtime` · `mtime_asc` · `size` · `size_asc` · `name` ·
 `name_desc` · `path` · `ctime`), `limit` (≤500, default 50), `offset`, `count` (cap for the
 total; 0 = don't count), `tags=0` / `keywords=0` (omit tags / keywords for speed).
 Rows carry `tags` and `keywords` (list of strings).
@@ -236,6 +237,17 @@ A content change clears generated keywords; hand-set ones (`manual`) are kept.
 | `POST /api/keywords {"id", "keywords": [..]}` | set by hand (status `manual`); `[]` = back to automatic |
 | `POST /api/keywords/generate {"id"}` | generate now for one file (works even when the batch phase is off) → `{"keywords"}` |
 | `POST /api/keywords/generate {"scope": "errors"\|"all"\|"todo"}` | re-queue (manual ones stay; `todo` re-queues nothing) and run keyword batches now, even with automatic generation off → `{"count"}` |
+
+## Embeddings
+
+Optional semantic search (`embeddings.enabled` is off by default). Dense float32 vectors are built
+sequentially in small batches from each file's extracted content and keywords via an OpenAI-compatible
+`/v1/embeddings` provider (`embeddings` section in config). Changing model or dimensions wipes stored
+vectors on the next run.
+
+| endpoint | |
+|---|---|
+| `POST /api/embeddings/generate {"scope": "errors"\|"all"\|"todo"}` | re-queue (`todo` re-queues nothing) and run embedding batches now, even with `embeddings.enabled` off → `{"ok": true, "count"}` (not available for tag-limited tokens) |
 
 ## Rules
 
@@ -419,7 +431,7 @@ Both are read-only POSTs (allowed for read-only tokens) but not for tag-limited 
 
 - `GET /api/status` retains stats, tags/tagged_files/rules/pending_suggestions, running,
   busy, job, last_error and db_bytes. Removes next_scan/scan_interval_minutes and adds
-  `{"extract_paused":false,"pending":10,"inbox":3,"trash":2,"keywords":{"enabled":false,"todo":0,"done":0,"error":0,"manual":0,"paused":false,"requested":false,"running":false},"thumbs_paused":false}`. Pending counts live
+  `{"extract_paused":false,"pending":10,"inbox":3,"trash":2,"keywords":{"enabled":false,"todo":0,"done":0,"error":0,"manual":0,"paused":false,"requested":false,"running":false},"embeddings":{"enabled":false,"todo":0,"done":0,"error":0,"model":"","paused":false,"requested":false,"running":false},"thumbs_paused":false}`. Pending counts live
   non-directory pending rows; Inbox/trash count files, not folders. Busy may be index,
   sync, rebalance, suggest or null. Job retains result/error/progress metadata.
 - `POST /api/sync {}` → `{"ok":true}` or 409 if busy. Queues full scan plus extraction
@@ -434,11 +446,11 @@ Both are read-only POSTs (allowed for read-only tokens) but not for tag-limited 
 - An LLM reply with no text (e.g. a reasoning model that spent `max_tokens` thinking,
   `finish_reason=length`) is retried with twice the budget, then stored as an error, never
   as an empty success.
-- `POST /api/stop {"kind"?}` → `{"ok":true}`. `kind`: `extract` | `keywords` | `thumbs`
+- `POST /api/stop {"kind"?}` → `{"ok":true}`. `kind`: `extract` | `keywords` | `embeddings` | `thumbs`
   pauses that background work (kills its batch) until `/api/extract`,
-  `/api/keywords/generate` or `/api/thumbs`; no kind pauses all three and stops an
-  in-process job. Keyword batches run in their own slot, so `busy` never says keywords;
-  see `keywords.running`.
+  `/api/keywords/generate`, `/api/embeddings/generate` or `/api/thumbs`; no kind pauses all four and stops an
+  in-process job. Keyword and embedding batches run in their own slots, so `busy` never says keywords/embeddings;
+  see `keywords.running` / `embeddings.running`.
 - `GET /api/log?since=seq` → `{"seq":1,"lines":[[1,1790000000.0,"message"]]}`.
 - `GET /api/errors` and `GET /api/skipped` retain shapes and exclude trash.
 - Session-only config, tokens and LLM-test routes retain their shapes:

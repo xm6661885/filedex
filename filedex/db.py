@@ -3,6 +3,7 @@
 files           : one row per file, metadata + extraction status (+ origin = where it was imported from)
 fts             : FTS5 (trigram) over name / path / body / kw, rowid == files.id
                   (kw = LLM keywords generated from body, one per line; files.kw_status tracks them)
+emb             : optional dense embeddings per file chunk (float32 BLOB; files.emb_status tracks them)
 tags            : hierarchical tag tree ("人物/永雏塔菲" has parent "人物"); name is the full path
 file_tags       : (file, tag, source) — source = manual | import | llm | rule:<id>
 rules           : saved searches that keep tags in sync (filedex/tags.py)
@@ -12,7 +13,7 @@ queries shorter than 3 chars fall back to LIKE so nothing is silently missed.
 """
 import os, sqlite3, time
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -32,7 +33,9 @@ CREATE TABLE IF NOT EXISTS files(
   seen INTEGER NOT NULL DEFAULT 0,         -- scan generation marker
   origin TEXT, trashed REAL, trash_from TEXT, thumb_mtime REAL, thumb_ok INTEGER,
   kw_status TEXT,                          -- NULL = to do (if body) | done | error | manual
-  kw_error TEXT
+  kw_error TEXT,
+  emb_status TEXT,                         -- NULL = to do (if body/kw) | done | error
+  emb_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
 CREATE INDEX IF NOT EXISTS idx_files_dir ON files(dir);
@@ -42,6 +45,12 @@ CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   name, path, body, kw, tokenize='trigram case_sensitive 0'
 );
+CREATE TABLE IF NOT EXISTS emb(
+  file_id INTEGER NOT NULL,
+  chunk   INTEGER NOT NULL,        -- 0..n-1 within the file
+  v       BLOB NOT NULL,           -- float32 little-endian, L2-normalized, length = dim*4
+  PRIMARY KEY(file_id, chunk)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS tags(
   id INTEGER PRIMARY KEY,
@@ -98,7 +107,7 @@ def _migrate(con):
     for name, typ in (("thumb_mtime", "REAL"), ("thumb_ok", "INTEGER")):  # pre-generated thumbnail state
         if name not in cols:
             con.execute(f"ALTER TABLE files ADD COLUMN {name} {typ}")
-    for name in ("kw_status", "kw_error"):
+    for name in ("kw_status", "kw_error", "emb_status", "emb_error"):
         if name not in cols:
             con.execute(f"ALTER TABLE files ADD COLUMN {name} TEXT")
     tcols = {r[1] for r in con.execute("PRAGMA table_info(tags)")}
@@ -223,7 +232,7 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
            max_size=None, after=None, before=None, field="all", plugin=None, status=None,
            include_dirs=False, dirs_only=False, regex=None, has_content=None,
            tags=None, not_tags=None, direct=None, tagged=None, trashed=False, category=None, storage_root=None,
-           keyword=None, fold=False, scope=None):
+           keyword=None, fold=False, scope=None, text=True):
     """Shared FROM/WHERE for search(), facets() and tag tree/rules. Returns dict.
     scope: (allow, deny) tag lists of a limited API token. allow non-empty = the row must match
     one of them; deny = it must match none (deny wins). Same matching as tags/not_tags.
@@ -232,10 +241,12 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
     any tag, False = untagged. A folder's tags count for everything inside it. fold: with tag
     filters, list a matching folder once instead of its contents (rows whose parent folder
     already matches are hidden; folders are included). keyword: each listed keyword must be
-    one of the file's keywords exactly (case-insensitive)."""
-    groups = parse_query(query)
+    one of the file's keywords exactly (case-insensitive). text=False skips query-term
+    predicates (used by semantic search so only structural filters apply)."""
+    groups = parse_query(query) if text else []
     # folding needs the folder row itself to pass every filter, so only plain tag/category views fold
-    fold = fold and not (groups or ext or not_ext or keyword or regex or plugin or status or has_content is not None
+    fold = fold and not (groups or (not text and (query or "").strip()) or ext or not_ext or keyword or regex
+                         or plugin or status or has_content is not None
                          or any(v is not None for v in (min_size, max_size, after, before)) or dirs_only)
     where, args = ["f.trashed IS NOT NULL" if trashed else "f.trashed IS NULL"], []
     if category:
@@ -457,19 +468,97 @@ def file_tags(con, ids):
     return out
 
 
+_SEARCH_SEL = ("f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir, f.plugin, f.status, f.origin, "
+               "(f.thumb_ok=1 AND f.thumb_mtime=f.mtime) AS thumb")
+MODES = ("text", "semantic", "hybrid")
+
+
+def _rrf(lists, k=60):
+    """Reciprocal Rank Fusion over ranked id lists -> [(id, score)] sorted desc."""
+    scores = {}
+    for lst in lists:
+        for rank, fid in enumerate(lst, 1):
+            scores[fid] = scores.get(fid, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def _attach_meta(con, out, with_tags, with_keywords):
+    if with_tags and out:
+        ft = file_tags(con, [r["id"] for r in out])
+        for r in out:
+            r["tags"] = ft.get(r["id"], [])
+    if with_keywords and out:
+        from . import keywords
+        keywords.attach(con, out)
+    return out
+
+
+def _fetch_by_ids(con, ids, order=None, limit=None, offset=0):
+    if not ids:
+        return []
+    if order:
+        rows = con.execute(f"SELECT {_SEARCH_SEL} FROM files f WHERE f.id IN ({_ids(ids)}) "
+                           f"ORDER BY {order} LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        return [dict(r) for r in rows]
+    by_id = {r["id"]: dict(r) for r in con.execute(f"SELECT {_SEARCH_SEL} FROM files f WHERE f.id IN ({_ids(ids)})")}
+    return [by_id[i] for i in ids if i in by_id]
+
+
+def _search_semantic(con, query, *, mode, limit, offset, snippet_len, sort, count_cap,
+                     with_tags, with_keywords, cfg, **flt):
+    from . import config, embeddings
+    cfg = cfg or config.load()
+    order = SORTS[sort]
+    cand = max(limit + offset, 50)
+    cand = min(cand, 200 if limit + offset <= 200 else 500)
+    b_sem = _build(con, query, text=False, **flt)
+    if mode == "semantic":
+        ranked = embeddings.rank(con, query, cfg, b_sem, limit=cand)
+        scores = dict(ranked)
+        snips = {}
+        all_ids = [fid for fid, _ in ranked]
+    else:
+        text_rows = search(con, query, limit=cand, offset=0, snippet_len=snippet_len, sort="rank",
+                           count_cap=0, with_tags=False, with_keywords=False, mode="text", **flt)
+        sem_ranked = embeddings.rank(con, query, cfg, b_sem, limit=cand)
+        k_rrf = max(1, int(embeddings.opts(cfg).get("hybrid_k") or 60))
+        fused = _rrf([[r["id"] for r in text_rows], [fid for fid, _ in sem_ranked]], k=k_rrf)
+        scores = dict(fused)
+        snips = {r["id"]: r.get("snip") for r in text_rows if r.get("snip")}
+        all_ids = [fid for fid, _ in fused]
+    if limit <= 0:
+        out = []
+    elif order:
+        out = _fetch_by_ids(con, all_ids, order=order, limit=limit, offset=offset)
+    else:
+        out = _fetch_by_ids(con, all_ids[offset:offset + limit])
+    for r in out:
+        r["score"] = scores.get(r["id"], 0)
+        r["snip"] = snips.get(r["id"])
+    _attach_meta(con, out, with_tags, with_keywords)
+    if count_cap:
+        return out, min(len(all_ids), count_cap)
+    return out
+
+
 def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", count_cap=0,
-           with_tags=False, with_keywords=False, **flt):
+           with_tags=False, with_keywords=False, mode="text", cfg=None, **flt):
     """Return list of dict rows. field: all|name|path|content|fast|keywords (fast = name+path
-    only; content = body + keywords; all = everything).
+    only; content = body + keywords; all = everything). mode: text|semantic|hybrid.
     Query syntax: terms ANDed, `-term` excludes, `a|b` either, "quoted" literal.
     count_cap>0: return (rows, total) where total counts matches up to count_cap."""
+    if mode not in MODES:
+        raise ValueError("mode must be text, semantic or hybrid")
+    if mode != "text" and (query or "").strip():
+        return _search_semantic(con, query, mode=mode, limit=limit, offset=offset, snippet_len=snippet_len,
+                                sort=sort, count_cap=count_cap, with_tags=with_tags,
+                                with_keywords=with_keywords, cfg=cfg, **flt)
     field = flt.get("field", "all")
     b = _build(con, query, **flt)
     w = " AND ".join(b["where"])
     wsql = f"{b['frm']} {'WHERE ' + w if w else ''}"
     order = SORTS[sort]
-    sel = ("f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir, f.plugin, f.status, f.origin, "
-           "(f.thumb_ok=1 AND f.thumb_mtime=f.mtime) AS thumb")
+    sel = _SEARCH_SEL
     terms = [x for neg, alts in b["groups"] if not neg for x in alts]
     if b["use_fts"]:
         snip = "NULL" if field == "fast" else f"snippet(fts, 2, '[', ']', '…', {int(snippet_len)})"
@@ -488,13 +577,7 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
     out = [dict(r) for r in rows]
     if field != "fast" and terms:
         _fill_snips(con, out, terms, snippet_len)
-    if with_tags and out:
-        ft = file_tags(con, [r["id"] for r in out])
-        for r in out:
-            r["tags"] = ft.get(r["id"], [])
-    if with_keywords and out:
-        from . import keywords
-        keywords.attach(con, out)
+    _attach_meta(con, out, with_tags, with_keywords)
     if count_cap:
         total = con.execute(f"SELECT count(*) FROM (SELECT 1 {wsql} LIMIT ?)", b["args"] + [count_cap]).fetchone()[0]
         return out, total

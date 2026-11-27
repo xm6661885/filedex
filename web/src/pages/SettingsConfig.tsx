@@ -27,7 +27,7 @@ export function LlmSection() {
   // providers as an ordered list so renames keep their row (server keeps a stored key via _from)
   const provs: [string, any][] = Object.entries(cfg.llm?.providers || {})
   const setProvs = (list: [string, any][]) => setCfg({ ...cfg, llm: { ...cfg.llm, providers: Object.fromEntries(list) } })
-  const users: [string, string, any][] = [['agent', 'Agent', cfg.agent], ['suggest', 'Tag suggestions', cfg.suggest], ['keywords', 'Keywords', cfg.keywords], ['query', 'SQL query', cfg.query],
+  const users: [string, string, any][] = [['agent', 'Agent', cfg.agent], ['suggest', 'Tag suggestions', cfg.suggest], ['keywords', 'Keywords', cfg.keywords], ['embeddings', 'Embeddings', cfg.embeddings], ['query', 'SQL query', cfg.query],
     ...plugins.filter((p) => p.llm).map((p) => ['plugin:' + p.name, 'Plugin ' + p.name, cfg.plugins?.[p.name]] as [string, string, any])]
   const setUser = (k: string, patch: any) => {
     const c = structuredClone(cfg)
@@ -90,6 +90,7 @@ export function LlmSection() {
       </section>
       <SuggestCard k={cfg.suggest || {}} set={(patch) => setUser('suggest', patch)} />
       <KeywordsCard k={cfg.keywords || {}} set={(patch) => setUser('keywords', patch)} />
+      <EmbeddingsCard k={cfg.embeddings || {}} set={(patch) => setUser('embeddings', patch)} />
       <QueryCard k={cfg.query || {}} set={(patch) => setUser('query', patch)} />
       <div class="row sticky-act"><Btn kind="p" busy={busy} onClick={doSave}>Save settings</Btn></div>
     </>
@@ -126,6 +127,25 @@ function KeywordsCard({ k, set }: { k: any; set: (patch: any) => void }) {
       </div>
       <label class="field">Prompt <span class="meta">(placeholders: {'{content} {name} {path} {max}'}; the reply should be a JSON array of strings)</span>
         <textarea rows={5} value={k.prompt || ''} onInput={(e) => set({ prompt: e.currentTarget.value })} /></label>
+    </section>
+  )
+}
+
+function EmbeddingsCard({ k, set }: { k: any; set: (patch: any) => void }) {
+  const num = (key: string, label: string, min: number, max: number, def: number) =>
+    <label class="field">{label}<input type="number" min={min} max={max} value={k[key] ?? def} onInput={(e) => set({ [key]: +e.currentTarget.value || def })} /></label>
+  return (
+    <section class="card"><div class="row"><h2 class="grow">Embeddings</h2>
+      <label class="ck"><input type="checkbox" checked={!!k.enabled} onChange={(e) => set({ enabled: e.currentTarget.checked })} /> Generate automatically</label></div>
+      <p class="meta">Optional dense vectors for Semantic and Hybrid search via an OpenAI-compatible <code>/v1/embeddings</code> endpoint.
+        Pick the provider and model under "Who uses which provider" (API key may be empty for self-hosted servers). Progress, pause and retry are under <a href={href('settings', {}, 'index')}>Extraction</a>.
+        Changing model or dimensions wipes stored vectors on the next run and re-embeds all files.</p>
+      <div class="grid-form">
+        {num('dim', 'Dimensions', 64, 2048, 512)}{num('chunk_chars', 'Chunk size (chars)', 200, 8000, 1500)}
+        {num('max_chunks', 'Max chunks / file', 1, 16, 3)}{num('batch', 'Chunks per batch', 1, 64, 8)}{num('hybrid_k', 'Hybrid RRF k', 1, 500, 60)}
+      </div>
+      <label class="field">Query instruction <span class="meta">(for asymmetric models like Qwen3; empty = raw query)</span>
+        <input value={k.query_instruction ?? ''} onInput={(e) => set({ query_instruction: e.currentTarget.value })} /></label>
     </section>
   )
 }

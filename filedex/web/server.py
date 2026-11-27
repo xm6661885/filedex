@@ -38,9 +38,10 @@ def route(method, path, auth=True, scoped=False, write=None):
     return deco
 
 
-IDLE_SECONDS = 30  # background extraction/thumbnails/keywords wait this long after a user write
+IDLE_SECONDS = 30  # background extraction/thumbnails/keywords/embeddings wait this long after a user write
 # background controls themselves: they must not pause what they start
-CONTROL_ROUTES = {"/api/sync", "/api/extract", "/api/reextract", "/api/thumbs", "/api/stop", "/api/keywords/generate"}
+CONTROL_ROUTES = {"/api/sync", "/api/extract", "/api/reextract", "/api/thumbs", "/api/stop",
+                  "/api/keywords/generate", "/api/embeddings/generate"}
 
 # ---------------------------------------------------------------- state / jobs
 class State:
@@ -64,6 +65,10 @@ class State:
         self.keywords_requested = False  # Generate now: run batches even with keywords.enabled off
         self.kw_proc = None             # keyword batch child (own slot, see keyword_loop)
         self.kw_wake = threading.Event()
+        self.embeddings_paused = False
+        self.embeddings_requested = False  # Generate now: run batches even with embeddings.enabled off
+        self.emb_proc = None               # embedding batch child (own slot, see embed_loop)
+        self.emb_wake = threading.Event()
         self.proc_kind = "index"
         self.proc_auto = False          # self.proc is background filler (auto extraction / thumbs)
         self.active_at = 0.0            # last user write request; background work waits IDLE_SECONDS
@@ -91,61 +96,83 @@ class State:
         except ValueError:
             return None
 
-    def run_keywords(self):
-        """One keyword batch in its own child process and slot (self.kw_proc): LLM-bound and
-        light, so it runs next to extraction/thumbnails instead of queueing behind them."""
-        n = max(1, int((self.cfg.get("keywords") or {}).get("batch") or 20))
-        cmd = [sys.executable, "-m", "filedex.cli", "keywords", "run", "-v", "--force", "--limit", str(n)]
-        self.kw_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                        text=True, bufsize=1, start_new_session=True, cwd=REPO)
+    def _run_phase(self, proc_attr, cmd):
+        """Run one bounded model-phase batch in its own child process slot (lightweight,
+        runs alongside extraction/thumbnails and frees memory on exit)."""
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             text=True, bufsize=1, start_new_session=True, cwd=REPO)
+        setattr(self, proc_attr, p)
         last = ""
-        for line in self.kw_proc.stdout:
+        for line in p.stdout:
             line = line.rstrip("\n"); last = line
             if not line.startswith("{"):
                 self.say(line)
-        self.kw_proc.wait(); self.kw_proc.stdout.close(); self.kw_proc = None
+        p.wait(); p.stdout.close(); setattr(self, proc_attr, None)
         try:
             return json.loads(last)
         except ValueError:
             return None
+
+    def run_keywords(self):
+        n = max(1, int((self.cfg.get("keywords") or {}).get("batch") or 20))
+        return self._run_phase("kw_proc", [sys.executable, "-m", "filedex.cli", "keywords", "run", "-v", "--force", "--limit", str(n)])
+
+    def run_embeddings(self):
+        n = max(1, int((self.cfg.get("embeddings") or {}).get("batch") or 8))
+        return self._run_phase("emb_proc", [sys.executable, "-m", "filedex.cli", "embed", "run", "-v", "--force", "--limit", str(n)])
 
     @property
     def keywords_running(self):
         p = self.kw_proc
         return p is not None and p.poll() is None
 
-    def keyword_loop(self):
-        """Background keyword batches: automatic when keywords.enabled, or after Generate now."""
-        from .. import keywords
+    @property
+    def embeddings_running(self):
+        p = self.emb_proc
+        return p is not None and p.poll() is None
+
+    def _phase_loop(self, kind, wake, run_fn, count_key, err_key):
+        """Shared background loop for optional model phases (keywords, embeddings).
+        Imports the phase module lazily so disabled phases add zero startup memory."""
+        paused_k, req_k = f"{kind}_paused", f"{kind}_requested"
         while True:
-            self.kw_wake.clear()
+            wake.clear()
             cfg = self.cfg
             more = False
             try:
-                if ((cfg.get("keywords") or {}).get("enabled") or self.keywords_requested) and not self.keywords_paused \
+                if ((cfg.get(kind) or {}).get("enabled") or getattr(self, req_k)) and not getattr(self, paused_k) \
                         and self.idle():
+                    mod = __import__(f"filedex.{kind}", fromlist=[kind])
                     con = db.connect(cfg["db_path"], readonly=True)
                     try:
-                        todo = keywords.todo(con)
+                        todo = mod.todo(con)
                     finally:
                         con.close()
                     if not todo:
-                        self.keywords_requested = False
+                        setattr(self, req_k, False)
                     else:
-                        r = self.run_keywords() or {}
-                        if r.get("keywords_skipped"):
-                            self.keywords_requested = False
-                            self.say("keywords: " + r["keywords_skipped"])
-                        elif r.get("keywords_unreachable"):  # back off; next tick tries again
-                            self.say("keywords: model unreachable, retrying later: " + r["keywords_unreachable"])
+                        r = run_fn() or {}
+                        if r.get(f"{kind}_skipped"):
+                            setattr(self, req_k, False)
+                            self.say(f"{kind}: " + r[f"{kind}_skipped"])
+                        elif r.get(f"{kind}_unreachable"):  # back off; next tick tries again
+                            self.say(f"{kind}: model unreachable, retrying later: " + r[f"{kind}_unreachable"])
                         elif not r.get("left"):
-                            self.keywords_requested = False
+                            setattr(self, req_k, False)
                         else:  # keep going while batches make progress
-                            more = bool(r.get("keywords", 0) + r.get("keyword_errors", 0)) and not self.keywords_paused
+                            more = bool(r.get(count_key, 0) + r.get(err_key, 0)) and not getattr(self, paused_k)
             except Exception as e:
-                self.say(f"keywords: {type(e).__name__}: {e}")
+                self.say(f"{kind}: {type(e).__name__}: {e}")
             if not more:
-                self.kw_wake.wait(min(60, max(5, float(cfg["storage"]["inbox_poll_seconds"]))))
+                wake.wait(min(60, max(5, float(cfg["storage"]["inbox_poll_seconds"]))))
+
+    def keyword_loop(self):
+        """Background keyword batches: automatic when keywords.enabled, or after Generate now."""
+        self._phase_loop("keywords", self.kw_wake, self.run_keywords, "keywords", "keyword_errors")
+
+    def embed_loop(self):
+        """Background embedding batches: automatic when embeddings.enabled, or after Generate now."""
+        self._phase_loop("embeddings", self.emb_wake, self.run_embeddings, "embedded", "embed_errors")
 
     def say(self, m):
         print(m, flush=True)
@@ -176,16 +203,17 @@ class State:
         return time.time() - self.active_at >= IDLE_SECONDS
 
     def touch(self):
-        """A user write request: kill background filler (auto extraction, thumbnails, keywords)
-        so it can't hold the database; the scheduler resumes once the user is idle again."""
+        """A user write request: kill background filler (auto extraction, thumbnails, keywords,
+        embeddings) so it can't hold the database; the scheduler resumes once the user is idle."""
         self.active_at = time.time()
-        kp = self.kw_proc
-        if kp is not None and kp.poll() is None:
-            self.say("— keywords: paused while you work —")
-            try:
-                os.killpg(kp.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        for label, attr in (("keywords", "kw_proc"), ("embeddings", "emb_proc")):
+            cp = getattr(self, attr)
+            if cp is not None and cp.poll() is None:
+                self.say(f"— {label}: paused while you work —")
+                try:
+                    os.killpg(cp.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         p = self.proc
         if self.proc_auto and p is not None and p.poll() is None:
             self.yielding = True
@@ -251,7 +279,7 @@ class State:
         """Run `filedex index` in a child process (own session) so stop can kill it instantly.
         auto: background batch that user activity may interrupt (see touch)."""
         cmd = [sys.executable, "-m", "filedex.cli", "index", "--trace"] + (["--retry-errors"] if retry_errors else [])
-        cmd += ["--limit", str(max(1, int(self.cfg["storage"]["extract_batch"]))), "--no-thumbs", "--no-keywords"]
+        cmd += ["--limit", str(max(1, int(self.cfg["storage"]["extract_batch"]))), "--no-thumbs", "--no-keywords", "--no-embed"]
         self.proc_kind = "index"
         self.proc_auto = auto and not scan
         if not scan:
@@ -268,6 +296,7 @@ class State:
         self.proc.stdout.close()
         self.proc = None
         self.kw_wake.set()  # fresh bodies may need keywords
+        self.emb_wake.set()  # fresh bodies may need embeddings
         if self.yielding and not self.stopping:
             self.yielding = False
             self.say("— extraction paused while you work; resumes when idle —")
@@ -286,7 +315,7 @@ class State:
             self.say("— failed — " + self.last_error)
 
     def stop(self, kind=None):
-        """Pause background work: kind = extract | keywords | thumbs, None = everything (and jobs)."""
+        """Pause background work: kind = extract | keywords | embeddings | thumbs, None = everything (and jobs)."""
         if kind in (None, "extract"):
             self.extract_paused = True
             self.extract_requested = False
@@ -294,6 +323,9 @@ class State:
         if kind in (None, "keywords"):
             self.keywords_paused = True
             self.keywords_requested = False
+        if kind in (None, "embeddings"):
+            self.embeddings_paused = True
+            self.embeddings_requested = False
         if kind in (None, "thumbs"):
             self.thumbs_paused = True
         if kind in (None, "keywords") and self.keywords_running:
@@ -301,9 +333,14 @@ class State:
                 os.killpg(self.kw_proc.pid, signal.SIGKILL)
             except (ProcessLookupError, AttributeError):
                 pass
+        if kind in (None, "embeddings") and self.embeddings_running:
+            try:
+                os.killpg(self.emb_proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, AttributeError):
+                pass
         own = {"extract": "index", "thumbs": "thumbs"}.get(kind)
         p = self.proc
-        if kind != "keywords" and p and p.poll() is None and (own is None or self.proc_kind == own):
+        if kind not in ("keywords", "embeddings") and p and p.poll() is None and (own is None or self.proc_kind == own):
             self.stopping = True
             try:
                 os.killpg(p.pid, signal.SIGKILL)  # whole group: plugin subprocesses too
@@ -641,5 +678,6 @@ def serve(cfg):
     httpd = Server((host, port), Req)
     threading.Thread(target=S.scheduler, daemon=True).start()
     threading.Thread(target=S.keyword_loop, daemon=True).start()
+    threading.Thread(target=S.embed_loop, daemon=True).start()
     print(f"filedex web on [{host}]:{port}", flush=True)
     httpd.serve_forever()

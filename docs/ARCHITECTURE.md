@@ -12,8 +12,9 @@ or automatic import sources.
 | `storage.py` | categories, Inbox publication/listing/polling, organize/split, rename, trash/restore/empty/purge, layout check/fix, rebalance |
 | `library.py` | migration import specs: plan/apply/undo, summaries and compatible JSONL journals |
 | `indexer.py` | full scan, metadata registration, stable-id relocation, bounded extraction, after-index rules/backups/views |
-| `db.py` | schema v5, migrations, shared search/facet/tag/rule/bulk predicates |
+| `db.py` | schema v6, migrations, shared search/facet/tag/rule/bulk predicates + semantic/hybrid RRF search |
 | `keywords.py` | optional LLM keywords from extracted content: batch phase after extraction, manual edits, search/facet helpers |
+| `embeddings.py` | optional dense embeddings (`emb` table) via OpenAI-compatible `/embeddings` + lazy `sqlite-vec` cosine ranking |
 | `config.py` | new config defaults, one-time in-memory legacy translation, shared Chinese category validation, secret masking |
 | `tags.py`, `views.py` | hierarchical tags, rules, suggestions, backups and generated symlink views |
 | `cli.py`, `cli_storage.py`, `cli_library.py`, `cli_tags.py` | shared backend commands |
@@ -34,7 +35,10 @@ made for, and whether it worked) and `tags.ord` (manual sibling order, 0 = by co
 `tags.hidden` (folded in the sidebar). v5 adds the FTS column `kw` (keywords, one per line;
 the v4 table is rebuilt once on upgrade), `files.kw_status/kw_error` (NULL = to do once the
 body is non-empty, `done`, `error`, `manual`) and `tags.fav` (favorites position, 0 = none;
-favorites survive prune like pinned tags). A trashed folder and its indexed descendants retain ids, body and
+favorites survive prune like pinned tags). v6 adds `emb(file_id, chunk, v BLOB) WITHOUT ROWID`
+(normalized little-endian float32 vectors) and `files.emb_status/emb_error` (NULL = to do once
+body or kw is non-empty, `done`, `error`); `meta.emb_model` (`<model>@<dim>`) identifies the
+active model so changing model or dimensions wipes and re-embeds all rows cleanly. A trashed folder and its indexed descendants retain ids, body and
 tags, with paths relocated under `.fdx-trash`. The FTS5 trigram table uses file ids as
 rowids.
 
@@ -48,7 +52,7 @@ and `trashed=1`. API search rows include a computed category; show includes tras
 
 Every public storage mutation takes `util.acquire_lock`, or accepts `locked=True`
 when the caller already holds that lock. Web rebalance jobs use `State.start_job`'s
-lock; scans and migration apply/undo also use the bulk lock. Extraction takes a separate `extract` lock (keyword runs their own `keywords` lock) (`acquire_lock(kind="extract")`), so only one
+lock; scans and migration apply/undo also use the bulk lock. Extraction takes a separate `extract` lock (keyword and embedding runs take their own `keywords` / `embeddings` locks) (`acquire_lock(kind="extract")`), so only one
 extraction runs at a time but uploads, organize, rename and trash proceed alongside it.
 That is safe because extraction writes results by file id and only when the row is still
 pending with the mtime it read (a move keeps id and mtime; a replaced file is redone; an
@@ -86,7 +90,13 @@ Keywords are a separate phase (`keywords.run`: newest first, small LLM pool, sin
 a result is kept only if the body version — `indexed_at` — is unchanged). CLI `filedex
 index` still runs it after extraction when `keywords.enabled`; the web runs it as its own
 job (below). Connection failures (DNS, refused, timeout) stop a batch without marking rows. Changing a body resets generated keywords
-(`indexer.reset_keywords`); manual keywords stay. After indexing, rules, daily tag
+(`indexer.reset_keywords`) and stored embeddings (`indexer.reset_embeddings`); manual keywords stay.
+Embeddings (`embeddings.run`) run sequentially in small chunk batches (`substr`-capped body reads,
+client-side Matryoshka truncation + L2 normalization to `dim`, default 512) so child memory stays low.
+Semantic/hybrid search (`db.search(mode="semantic"|"hybrid")`) lazily loads `sqlite-vec` scalar
+functions (`vec_distance_cosine`) on a plain `emb` join with `db._build(text=False)` (inheriting all
+structural filters and token scopes) using a bounded top-N sorter (no `GROUP BY` temp B-tree) and
+RRF fusion for `hybrid`. After indexing, rules, daily tag
 backups and optional views run.
 
 ## Scheduler and jobs
@@ -104,17 +114,18 @@ later. Thumbnails/keywords commit per row so the write lock is never held across
 filedex index --no-scan --limit <extract_batch> --newest-first --trace
 ```
 
-(with `--no-keywords --no-thumbs`). It continues productive batches immediately and backs
+(with `--no-keywords --no-embed --no-thumbs`). It continues productive batches immediately and backs
 off when plugins cannot make progress. `/api/sync` queues a scan plus one limited
 extraction batch. Thumbnail batches share that slot but yield to any user action.
 
-Keywords have their own thread and child slot (`State.keyword_loop`, `filedex keywords run
---force --limit <keywords.batch>`, lock kind `keywords`), so they run alongside extraction
-and thumbnails: automatically when `keywords.enabled`, or after "Generate now"
-(`/api/keywords/generate {"scope"}`) until nothing is left. An extraction batch wakes it.
+Keywords and embeddings each have their own thread and child slot (`State.keyword_loop` / `State.embed_loop`,
+sharing `_phase_loop`; `filedex keywords run` / `filedex embed run` with `--force --limit`, own locks),
+so they run alongside extraction and thumbnails: automatically when enabled, or after "Generate now"
+(`/api/keywords/generate`, `/api/embeddings/generate`) until nothing is left. The phase module is imported
+lazily so disabled phases add no startup memory. An extraction batch wakes both.
 
-`/api/stop {"kind"}` pauses one of extract | keywords | thumbs (killing its child); no kind
-pauses all three and cancels an in-process job.
+`/api/stop {"kind"}` pauses one of extract | keywords | embeddings | thumbs (killing its child); no kind
+pauses all of them and cancels an in-process job.
 Status exposes that pause and live pending/Inbox/trash counts. No periodic full scan,
 settling timer, source importer or automatic organizer remains.
 

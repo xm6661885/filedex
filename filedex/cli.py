@@ -35,12 +35,16 @@ def out_json(v):
 
 def cmd_search(a, cfg):
     con = open_db(cfg)
-    if a.count:
-        _, total = db.search(con, " ".join(a.query), limit=0, count_cap=10 ** 9, **filters(a))
-        print(total); return
-    rows = db.search(con, " ".join(a.query), limit=a.limit, offset=a.offset, sort=a.sort,
-                     snippet_len=a.snippet_len, with_tags=a.json or a.jsonl or a.show_tags,
-                     with_keywords=a.json or a.jsonl or a.show_keywords, **filters(a))
+    mode = "semantic" if a.semantic else "hybrid" if a.hybrid else "text"
+    try:
+        if a.count:
+            _, total = db.search(con, " ".join(a.query), limit=0, count_cap=10 ** 9, mode=mode, cfg=cfg, **filters(a))
+            print(total); return
+        rows = db.search(con, " ".join(a.query), limit=a.limit, offset=a.offset, sort=a.sort,
+                         snippet_len=a.snippet_len, with_tags=a.json or a.jsonl or a.show_tags,
+                         with_keywords=a.json or a.jsonl or a.show_keywords, mode=mode, cfg=cfg, **filters(a))
+    except (ValueError, RuntimeError) as e:
+        raise SystemExit(str(e))
     for r in rows:
         r["mtime_iso"] = datetime.datetime.fromtimestamp(r["mtime"]).isoformat(timespec="seconds")
     if a.json or a.jsonl:
@@ -163,6 +167,12 @@ def cmd_index(a, cfg):
             a.no_keywords = True
         else:
             fds["keywords"] = fd
+    if not (a.no_embed or a.scan_only):  # embedding phase: skip if an embed run (web) has it
+        fd = acquire_lock(cfg, kind="embeddings")
+        if fd is None:
+            a.no_embed = True
+        else:
+            fds["embeddings"] = fd
 
     def drop_bulk():
         if "" in fds and "extract" in fds:
@@ -174,7 +184,8 @@ def cmd_index(a, cfg):
     signal.signal(signal.SIGTERM, lambda *_: ix.stop.set())
     try:
         s = ix.run(scan=scan, extract=not a.scan_only, limit=a.limit, retry_errors=a.retry_errors,
-                   order="new" if a.newest_first else "old", keywords=not a.no_keywords, on_scanned=drop_bulk)
+                   order="new" if a.newest_first else "old", keywords=not a.no_keywords, embed=not a.no_embed,
+                   on_scanned=drop_bulk)
         if not (a.no_thumbs or a.scan_only or ix.stop.is_set()):
             from . import thumbs
             con = db.connect(cfg["db_path"])
@@ -303,6 +314,37 @@ def cmd_keywords(a, cfg):
     con.commit()
 
 
+def cmd_embed(a, cfg):
+    from . import embeddings
+    act = a.emb_cmd
+    if act == "status":
+        con = open_db(cfg)
+        out_json({**embeddings.counts(con), "enabled": bool(embeddings.opts(cfg).get("enabled")),
+                  "check": embeddings.check(cfg)})
+        return
+    if act == "requeue":
+        con = open_db(cfg, write=True)
+        print(f"{embeddings.requeue(con, a.scope)} files queued")
+        con.commit()
+        return
+    if act == "run":
+        fd = acquire_lock(cfg, kind="embeddings")
+        if fd is None:
+            raise SystemExit("an embedding run is active; retry later")
+        try:
+            con = open_db(cfg, write=True)
+            msg = embeddings.check(cfg, a.force)
+            if msg:
+                raise SystemExit(msg)
+            stop = threading.Event()
+            signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            print(json.dumps(embeddings.run(cfg, con, limit=a.limit, stop=stop, log=lambda m: print(m, flush=True),
+                                            trace=(lambda m: print(m, flush=True)) if a.verbose else None,
+                                            force=a.force), ensure_ascii=False))  # one line: the web reads it
+        finally:
+            os.close(fd)
+
+
 def cmd_plugins(a, cfg):
     if a.json:
         print(json.dumps(plugins.describe(cfg), ensure_ascii=False, default=str)); return
@@ -367,6 +409,9 @@ def main(argv=None):
 
     s = sub.add_parser("search", aliases=["s"], help="search the index")
     add_filters(s)
+    mg = s.add_mutually_exclusive_group()
+    mg.add_argument("-S", "--semantic", action="store_true", help="semantic (vector) search over indexed content")
+    mg.add_argument("--hybrid", action="store_true", help="hybrid text + semantic search (RRF)")
     s.add_argument("--sort", choices=list(db.SORTS), default="rank")
     s.add_argument("-n", "--limit", type=int, default=20)
     s.add_argument("--offset", type=int, default=0)
@@ -410,6 +455,7 @@ def main(argv=None):
     s.add_argument("--wait", action="store_true", help="wait for a running indexer instead of failing")
     s.add_argument("--no-thumbs", action="store_true", help="skip pre-generating thumbnails after extraction")
     s.add_argument("--no-keywords", action="store_true", help="skip LLM keyword generation (when enabled in config)")
+    s.add_argument("--no-embed", action="store_true", help="skip embedding generation (when enabled in config)")
     s.add_argument("--trace", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_index)
 
@@ -451,6 +497,16 @@ def main(argv=None):
     s.add_argument("-n", "--limit", type=int); s.add_argument("-v", "--verbose", action="store_true")
     s.add_argument("--force", action="store_true", help="run even with automatic generation off")
     p.set_defaults(fn=cmd_keywords)
+
+    p = sub.add_parser("embed", aliases=["emb"], help="dense embeddings for semantic search")
+    es = p.add_subparsers(dest="emb_cmd", required=True)
+    es.add_parser("status", help="counts: to do / done / error + active model")
+    s = es.add_parser("requeue", help="re-embed: errors (default) or all")
+    s.add_argument("scope", nargs="?", default="errors", choices=["errors", "all"])
+    s = es.add_parser("run", help="generate embeddings for files that have none (needs embeddings.enabled or --force)")
+    s.add_argument("-n", "--limit", type=int); s.add_argument("-v", "--verbose", action="store_true")
+    s.add_argument("--force", action="store_true", help="run even with automatic generation off")
+    p.set_defaults(fn=cmd_embed)
     s = sub.add_parser("config", help="config helpers"); s.add_argument("action", choices=["path", "show"])
     s.set_defaults(fn=cmd_config)
     sub.add_parser("serve", help="run web UI + Inbox/extraction scheduler (systemd)").set_defaults(fn=cmd_serve)

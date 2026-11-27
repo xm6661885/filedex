@@ -13,7 +13,7 @@ MAX_ROWS = 2000
 def _schema(con):
     out = []
     for name, sql in con.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table','view') "
-                                 "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'fts_%' ORDER BY name"):
+                                 "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'fts_%' AND name!='emb' ORDER BY name"):
         out.append((sql or name).strip() + ";")
     return "\n".join(out)
 

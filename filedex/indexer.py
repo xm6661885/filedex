@@ -22,7 +22,7 @@ def drop_rows(con, ids):
     if not ids:
         return
     q = db._ids(ids)
-    for t, c in (("fts", "rowid"), ("file_tags", "file_id"), ("tag_suggestions", "file_id"), ("files", "id")):
+    for t, c in (("fts", "rowid"), ("emb", "file_id"), ("file_tags", "file_id"), ("tag_suggestions", "file_id"), ("files", "id")):
         con.execute(f"DELETE FROM {t} WHERE {c} IN ({q})")
 
 
@@ -38,6 +38,12 @@ def reset_keywords(con, fid):
     """The body of `fid` changed: generated keywords are stale (manual ones stay)."""
     if con.execute("UPDATE files SET kw_status=NULL, kw_error=NULL WHERE id=? AND coalesce(kw_status,'')!='manual'", (fid,)).rowcount:
         con.execute("UPDATE fts SET kw='' WHERE rowid=? AND kw!=''", (fid,))
+
+
+def reset_embeddings(con, fid):
+    """The body of `fid` changed: stored embeddings are stale."""
+    con.execute("UPDATE files SET emb_status=NULL, emb_error=NULL WHERE id=?", (fid,))
+    con.execute("DELETE FROM emb WHERE file_id=?", (fid,))
 
 
 REQUEUE_SCOPES = ("errors", "incomplete", "all")
@@ -189,6 +195,7 @@ class Indexer:
                     # content stale/irrelevant: clear body (and generated keywords) now, extract later
                     if con.execute("UPDATE fts SET body='' WHERE rowid=? AND body!=''", (fid,)).rowcount:
                         reset_keywords(con, fid)
+                        reset_embeddings(con, fid)
             con.commit()
             batch.clear()
 
@@ -388,6 +395,7 @@ class Indexer:
                                (st, err, time.time(), fid, *statuses, mtime) + ((path,) if err else ())).rowcount:
                     if con.execute("UPDATE fts SET body=? WHERE rowid=? AND body IS NOT ?", (body, fid, body)).rowcount:
                         reset_keywords(con, fid)
+                        reset_embeddings(con, fid)
             con.commit(); results.clear()
 
         ex = ThreadPoolExecutor(workers)
@@ -472,6 +480,7 @@ class Indexer:
             con.execute("DELETE FROM fts WHERE rowid=?", (fid,))
             con.execute("INSERT INTO fts(rowid,name,path,body,kw) VALUES(?,?,?,'',?)", (fid, name, path, (kw[0] or "") if kw else ""))
             reset_keywords(con, fid)
+            reset_embeddings(con, fid)
             con.commit()
             if not pname:
                 con.execute("UPDATE files SET indexed_at=? WHERE id=?", (time.time(), fid)); con.commit()
@@ -487,6 +496,7 @@ class Indexer:
             con.execute("UPDATE fts SET body=? WHERE rowid=?", (body, fid))
             con.execute("UPDATE files SET status=?, error=?, indexed_at=? WHERE id=?", (stt, err, time.time(), fid))
             reset_keywords(con, fid)
+            reset_embeddings(con, fid)
             con.commit()
         finally:
             con.close()
@@ -539,12 +549,13 @@ class Indexer:
             con.execute("DELETE FROM fts WHERE rowid=?", (fid,))
             con.execute("INSERT INTO fts(rowid,name,path,body,kw) VALUES(?,?,?,?,?)", (fid, name, path, text, (kw[0] or "") if kw else ""))
             reset_keywords(con, fid)
+            reset_embeddings(con, fid)
             con.commit()
             return {"id": fid, "unchanged": False}
         finally:
             con.close()
 
-    def run(self, scan=True, extract=True, limit=None, retry_errors=False, order="old", keywords=True, on_scanned=None):
+    def run(self, scan=True, extract=True, limit=None, retry_errors=False, order="old", keywords=True, embed=True, on_scanned=None):
         con = db.connect(self.cfg["db_path"])
         summary = {}
         try:
@@ -557,6 +568,9 @@ class Indexer:
             if extract and keywords and not self.stop.is_set():
                 from . import keywords as kw
                 summary.update(kw.run(self.cfg, con, limit=limit, stop=self.stop, log=self.log, trace=self.trace))
+            if extract and embed and not self.stop.is_set():
+                from . import embeddings as emb
+                summary.update(emb.run(self.cfg, con, limit=limit, stop=self.stop, log=self.log, trace=self.trace))
             if not self.stop.is_set():
                 summary.update(self.after_index(con))
             summary["seconds"] = round(time.time() - float(db.get_meta(con, "last_scan_start", time.time())), 1)

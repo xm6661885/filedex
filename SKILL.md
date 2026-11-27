@@ -17,6 +17,8 @@ filedex search "带 空格 的短语"         # 引号内作为一个整体子�
 filedex search -f name report         # 仅文件名；-f path / -f content（提取内容+关键词）/ -f keywords
 filedex search -k 台风 --show-keywords  # 带有该关键词（整词，大小写不敏感，可重复）的文件；--show-keywords 显示关键词
 filedex search -F report              # 快速模式：只匹配文件名+路径，不搜内容（更快，适合按名字找文件）
+filedex search -S 报销流程             # 语义向量搜索（需先生成嵌入向量，适合同义/概念搜索）
+filedex search --hybrid 报销流程       # 混合搜索（全文 + 语义 RRF 融合，兼顾精确词与语义）
 filedex search -e pdf -e md 合同       # 按后缀
 filedex search -u ~/Storage --after 7d   # 目录 + 7 天内修改（也支持 2026-01-01、12h）
 filedex search --min-size 100M --sort size   # 无关键词时纯按元数据筛选
@@ -95,6 +97,7 @@ filedex show FILE --start 4000        # 内容分页（默认显示 4000 字符�
 - `filedex status`：文件数、上次扫描、是否正在运行。`filedex errors`：提取失败列表。`filedex plugins`：插件及后缀路由。
 - 重新提取：`filedex reextract errors|incomplete|all [--plugin P] [-n]`（incomplete = 标记成功但模型其实没返回内容的，如只有 size/EXIF 行的图片；-n 只计数），之后服务会自动跑，或 `filedex index --no-scan`。
 - 关键词（`keywords.enabled` 开启后提取完自动生成）：`filedex kw show FILE`、`kw set FILE 词...`（手动，内容变化也保留；不给词 = 恢复自动）、`kw gen FILE`（立即生成一个）、`kw status`、`kw requeue [errors|all]`、`kw run -n 50`（`--force` = 未开启自动时也跑）。
+- 语义向量（可选开关 `embeddings.enabled`，默认关闭）：`filedex embed status`、`embed run -n 50 [--force]`、`embed requeue [errors|all]`；`filedex index --no-embed` 跳过。更换模型或维度后会自动清空重建。
 - 手动更新：`filedex index`（若服务正在跑会提示；加 `--wait` 等待；结束时顺带生成缩略图，`--no-thumbs` 跳过）。服务会处理 Inbox 和后台批次，一般不必手动。
 - 缩略图：`filedex thumbs --status` 看待生成数，`filedex thumbs -n 200` 生成一批，`--force` 全部重做。服务在空闲时自动小批生成（`storage.auto_thumbs`）。
 - 手动编辑过的记录状态为 `manual`，扫描/提取不会覆盖（Web UI 的“立即索引”可恢复自动提取）。

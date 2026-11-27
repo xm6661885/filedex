@@ -1,14 +1,16 @@
-"""Unified LLM access. Every model user (agent, LLM plugins, tag suggestions) names a
+"""Unified LLM access. Every model user (agent, LLM plugins, tag suggestions, embeddings) names a
 provider from cfg["llm"]["providers"] and may override the model; this module merges
-them into one settings dict and talks OpenAI-compatible /chat/completions.
+them into one settings dict and talks OpenAI-compatible /chat/completions and /embeddings.
 
 settings = resolve(cfg, {"provider": "local", "model": "qwen2.5-vl"})
 text = chat(settings, [{"role": "user", "content": "hi"}], max_tokens=200)
 """
-import json, time, urllib.error, urllib.request
+import array, base64, json, re, sys, time, urllib.error, urllib.request
 
 # keys that belong to the endpoint (provider); usage sections can only override model/extra
 PROVIDER_KEYS = ("base_url", "api_key", "model", "token_limit_param", "timeout", "retries", "extra_body")
+# connection-level failures (DNS, refused, timeout): the file isn't at fault, so not an error row
+UNREACHABLE = re.compile(r"URLError|ConnectionError|ConnectionRefused|timed out|Name or service|No address associated")
 
 
 def provider_names(cfg):
@@ -39,11 +41,12 @@ def resolve(cfg, usage=None):
     return out
 
 
-def check(settings):
+def check(settings, require_key=True):
     """Error message if unusable, else None."""
     if not settings:
         return "LLM is not configured"
-    missing = [k for k in ("base_url", "api_key", "model") if not settings.get(k)]
+    req = ("base_url", "api_key", "model") if require_key else ("base_url", "model")
+    missing = [k for k in req if not settings.get(k)]
     if missing:
         return f"LLM provider {settings.get('provider', '?')} is missing {'/'.join(missing)} (Settings → Models)"
 
@@ -55,10 +58,12 @@ def check_cfg(cfg, usage=None):
         return str(e)
 
 
-def request(settings, payload, stream=False):
-    """POST payload to /chat/completions; returns the open response (caller closes)."""
-    url = settings["base_url"].rstrip("/") + "/chat/completions"
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + settings["api_key"]}
+def request(settings, payload, stream=False, path="/chat/completions"):
+    """POST payload to `path` under base_url; returns the open response (caller closes)."""
+    url = settings["base_url"].rstrip("/") + path
+    headers = {"Content-Type": "application/json"}
+    if settings.get("api_key"):
+        headers["Authorization"] = "Bearer " + settings["api_key"]
     if stream:
         headers["Accept"] = "text/event-stream"
     req = urllib.request.Request(url, json.dumps(payload, ensure_ascii=False).encode(), headers)
@@ -112,3 +117,58 @@ def chat(settings, messages, max_tokens=600, allow_empty=False, **extra):
             last = f"{type(e).__name__}: {e}"
         time.sleep(2 ** attempt * 3)
     raise (EmptyReply if last.startswith("EmptyReply") else RuntimeError)(last)
+
+
+def _decode_vec(v):
+    """Decode one embedding (base64 float32 or JSON float list) into a compact float32 array."""
+    if isinstance(v, str):
+        a = array.array("f")
+        a.frombytes(base64.b64decode(v))
+        if sys.byteorder == "big":
+            a.byteswap()
+        return a
+    return array.array("f", v)
+
+
+def embed(settings, texts, *, dimensions=None):
+    """POST /embeddings {model, input: texts}; same retry policy as chat.
+    Returns float32 array.array vectors in input order (sorted by `index`)."""
+    texts = list(texts)
+    if not texts:
+        return []
+    msg = check(settings, require_key=False)
+    if msg:
+        raise RuntimeError(msg)
+    payload = {"model": settings["model"], "input": texts, "encoding_format": "base64"}
+    if dimensions:
+        payload["dimensions"] = int(dimensions)
+    payload.update(settings.get("extra_body") or {})
+    last = None
+    optional_stripped = False
+    max_attempts = max(1, int(settings.get("retries") or 3))
+    attempt = 0
+    while attempt < max_attempts:
+        try:
+            with request(settings, payload, path="/embeddings") as r:
+                data = json.load(r)
+            items = sorted(data.get("data") or [], key=lambda x: x.get("index", 0))
+            if len(items) != len(texts):
+                raise RuntimeError(f"Expected {len(texts)} embeddings, got {len(items)}")
+            return [_decode_vec(x["embedding"]) for x in items]
+        except urllib.error.HTTPError as e:
+            body = e.read()[:200]
+            last = f"HTTP {e.code}: {body!r}"
+            # Some OpenAI-compatible servers reject optional encoding_format/dimensions with 400/422.
+            if e.code in (400, 422) and not optional_stripped and ("encoding_format" in payload or "dimensions" in payload):
+                payload.pop("encoding_format", None)
+                payload.pop("dimensions", None)
+                optional_stripped = True
+                continue
+            if e.code not in (408, 409, 429) and e.code < 500:
+                break
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+        attempt += 1
+        if attempt < max_attempts:
+            time.sleep(2 ** (attempt - 1) * 3)
+    raise RuntimeError(last)

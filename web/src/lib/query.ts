@@ -4,6 +4,7 @@ import type { Q } from './api'
 import { tagList } from './util'
 
 export const SORTS: [string, string][] = [['mtime', 'Newest'], ['name', 'Name'], ['size', 'Largest'], ['rank', 'Relevance']]
+export const SEARCH_MODES: [string, string][] = [['text', 'Text'], ['hybrid', 'Hybrid'], ['semantic', 'Semantic']]
 
 export function filterQuery(p: URLSearchParams, withCat = true): Q {
   const q: Q = {}
@@ -19,6 +20,8 @@ export function filterQuery(p: URLSearchParams, withCat = true): Q {
   const f = p.get('field')
   if (f === 'fast') q.fast = 1
   else if (f && f !== 'all') q.field = f
+  const m = p.get('mode')
+  if (m === 'semantic' || m === 'hybrid') q.mode = m
   return q
 }
 

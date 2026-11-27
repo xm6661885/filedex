@@ -22,6 +22,15 @@ def status(req):
         st["thumbs"] = thumbs.counts(con)
         st["thumbs_pending"] = st["thumbs"]["pending"]
         st["keywords"] = {**keywords.counts(con), "enabled": bool((S.cfg.get("keywords") or {}).get("enabled"))}
+        # Lazy counts query: avoid importing embeddings/sqlite_vec during normal status polls.
+        emb_todo = con.execute("SELECT count(*) FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL "
+                               "AND f.is_dir=0 AND f.emb_status IS NULL AND f.status IN ('done','manual') "
+                               "AND (fts.body!='' OR fts.kw!='')").fetchone()[0]
+        emb_st = {"todo": emb_todo, "model": db.get_meta(con, "emb_model") or "",
+                  "enabled": bool((S.cfg.get("embeddings") or {}).get("enabled"))}
+        emb_st.update({k or "none": v for k, v in con.execute(
+            "SELECT emb_status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 AND emb_status IS NOT NULL GROUP BY 1")})
+        st["embeddings"] = emb_st
         st["rules"] = con.execute("SELECT count(*) FROM rules WHERE enabled=1").fetchone()[0]
         st["pending_suggestions"] = con.execute(
             "SELECT count(DISTINCT file_id) FROM tag_suggestions JOIN files ON files.id=file_id WHERE files.trashed IS NULL AND state='pending'").fetchone()[0]
@@ -36,6 +45,9 @@ def status(req):
     st["keywords"]["paused"] = S.keywords_paused
     st["keywords"]["requested"] = S.keywords_requested
     st["keywords"]["running"] = S.keywords_running
+    st["embeddings"]["paused"] = S.embeddings_paused
+    st["embeddings"]["requested"] = S.embeddings_requested
+    st["embeddings"]["running"] = S.embeddings_running
     st["thumbs_paused"] = S.thumbs_paused
     return st
 
@@ -121,10 +133,10 @@ def thumbs_run(req):
 
 @route("POST", "/api/stop")
 def stop(req):
-    """{kind?: extract|keywords|thumbs} pauses that background work; no kind = everything."""
+    """{kind?: extract|keywords|embeddings|thumbs} pauses that background work; no kind = everything."""
     kind = req.b("kind") or None
-    if kind not in (None, "extract", "keywords", "thumbs"):
-        raise HttpError(400, "kind must be extract, keywords or thumbs")
+    if kind not in (None, "extract", "keywords", "embeddings", "thumbs"):
+        raise HttpError(400, "kind must be extract, keywords, embeddings or thumbs")
     S.stop(kind)
     return {"ok": True}
 

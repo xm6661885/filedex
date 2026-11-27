@@ -144,7 +144,9 @@ def _sql(cfg, session, args):
         allowed.add(sqlite3.SQLITE_RECURSIVE)
     # FTS5 internally reads PRAGMA data_version when its virtual table opens.
     con.set_authorizer(lambda action, a, b, c, d: sqlite3.SQLITE_OK
-                       if (action in allowed and not (action == sqlite3.SQLITE_READ and a == "files" and c == "main" and d != "files")) or (action == sqlite3.SQLITE_PRAGMA and a == "data_version")
+                       if (action in allowed and not (action == sqlite3.SQLITE_READ and a == "emb")
+                           and not (action == sqlite3.SQLITE_READ and a == "files" and c == "main" and d != "files"))
+                       or (action == sqlite3.SQLITE_PRAGMA and a == "data_version")
                        else sqlite3.SQLITE_DENY)
     con.set_progress_handler(lambda: 1 if session.cancel.is_set() or time.monotonic() > deadline else 0, 1000)
     try:

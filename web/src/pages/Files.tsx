@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { get, post } from '../lib/api'
-import { filterObj, filterQuery, pageSize, SORTS } from '../lib/query'
+import { filterObj, filterQuery, pageSize, SEARCH_MODES, SORTS } from '../lib/query'
 import { go, href, route, setParams } from '../lib/router'
 import { act, bumpFiles, filesVer, refreshVer, storageInfo, tagsVer } from '../lib/store'
 import type { FileRow } from '../lib/types'
@@ -158,8 +158,8 @@ export function SearchBox({ value, onSearch, placeholder, big }: { value: string
 
 function Filters({ scope }: { scope: string }) {
   const p = route.value.params
-  const [f, setF] = useState<Record<string, string>>(() => Object.fromEntries(['ext', 'after', 'before', 'min_size', 'max_size', 'not_tag', 'field', 'keyword'].map((k) => [k, p.get(k) || ''])))
-  const apply = (patch: Record<string, string>) => { const n = { ...f, ...patch }; setF(n); setParams({ ...n, field: n.field === 'all' ? '' : n.field, page: null }, true) }
+  const [f, setF] = useState<Record<string, string>>(() => Object.fromEntries(['ext', 'after', 'before', 'min_size', 'max_size', 'not_tag', 'field', 'mode', 'keyword'].map((k) => [k, p.get(k) || ''])))
+  const apply = (patch: Record<string, string>) => { const n = { ...f, ...patch }; setF(n); setParams({ ...n, field: n.field === 'all' ? '' : n.field, mode: n.mode === 'text' ? '' : n.mode, page: null }, true) }
   const inp = (k: string, label: string, ph: string) => <label class="field">{label}<input value={f[k]} placeholder={ph} onChange={(e) => apply({ [k]: e.currentTarget.value.trim() })} /></label>
   return (
     <div class="card adv">
@@ -169,9 +169,11 @@ function Filters({ scope }: { scope: string }) {
         <label class="field">Exclude tags<TagInput value={f.not_tag} onInput={(v) => setF({ ...f, not_tag: v })} onEnter={() => apply({})} /></label>
         <label class="field">Match in<select value={f.field || 'all'} onChange={(e) => apply({ field: e.currentTarget.value })}>
           <option value="all">Name, path, contents and keywords</option><option value="fast">Name and path (fast)</option><option value="name">File name</option><option value="content">Contents and keywords</option><option value="keywords">Keywords only</option></select></label>
+        <label class="field">Search mode<select value={f.mode || 'text'} onChange={(e) => apply({ mode: e.currentTarget.value })}>
+          {SEARCH_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></label>
       </div>
       <p class="meta small">Search syntax: spaces = all terms, <code>-word</code> excludes, <code>a|b</code> either, <code>"two words"</code> exact phrase.</p>
-      <div class="row"><Btn onClick={() => apply({ ext: '', after: '', before: '', min_size: '', max_size: '', not_tag: '', field: '', keyword: '' })}>Clear filters</Btn></div>
+      <div class="row"><Btn onClick={() => apply({ ext: '', after: '', before: '', min_size: '', max_size: '', not_tag: '', field: '', mode: '', keyword: '' })}>Clear filters</Btn></div>
       <SqlPanel filters={filterObj(p)} scope={scope} />
     </div>
   )
@@ -186,7 +188,7 @@ function Chips() {
   if (p.get('untagged') && (tags.length || p.get('q'))) ch.push(['u', 'Untagged', () => setParams({ untagged: null, page: null })])
   const kws = p.getAll('keyword')
   if (kws.length && (kws.length > 1 || tags.length || p.get('q') || p.get('cat'))) kws.forEach((k, i) => ch.push(['k' + i, 'Keyword ' + k, () => setParams({ keyword: kws.filter((_, j) => j !== i), page: null })]))
-  const L: Record<string, string> = { ext: 'Type', after: 'After', before: 'Before', min_size: '≥', max_size: '≤', not_tag: 'Without', field: 'In' }
+  const L: Record<string, string> = { ext: 'Type', after: 'After', before: 'Before', min_size: '≥', max_size: '≤', not_tag: 'Without', field: 'In', mode: 'Mode' }
   for (const k of Object.keys(L)) if (p.get(k)) ch.push([k, `${L[k]} ${k === 'not_tag' ? tagList(p.get(k)!).join(', ') : p.get(k)}`, () => setParams({ [k]: null, page: null })])
   if (!ch.length) return null
   return <div class="fchips">{ch.map(([k, l, fn]) => <span key={k} class="fchip">{l}<button type="button" aria-label={`Remove filter ${l}`} onClick={fn}><Ic.IClose size={13} /></button></span>)}

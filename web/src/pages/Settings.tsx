@@ -132,7 +132,7 @@ function IndexSection() {
     get('/api/config').then(setCfg).catch(() => {})
   }, [])
   const call = (path: string, body: any, msg: string) => act('Working', () => post(path, body), msg).then(() => setTimeout(pollStatus, 600))
-  const autoThumbs = cfg?.storage?.auto_thumbs !== false, autoExtract = !!cfg?.storage?.auto_extract, autoKw = !!cfg?.keywords?.enabled
+  const autoThumbs = cfg?.storage?.auto_thumbs !== false, autoExtract = !!cfg?.storage?.auto_extract, autoKw = !!cfg?.keywords?.enabled, autoEmb = !!cfg?.embeddings?.enabled
   // k = "storage.auto_extract" etc.: re-read the config so nothing edited elsewhere is overwritten
   const setAuto = async (k: string, v: boolean) => {
     const c = await get('/api/config'); const [sec, key] = k.split('.'); (c[sec] ??= {})[key] = v
@@ -151,6 +151,7 @@ function IndexSection() {
   if (!s) return <Loading />
   const by = s.by_status || {}
   const kw: any = s.keywords || {}
+  const emb: any = s.embeddings || {}
   const th = s.thumbs || { total: 0, done: 0, failed: 0, pending: s.thumbs_pending || 0 }
   const stat = (n: any, l: string) => <div class="stat"><b>{n ?? 0}</b><span class="meta">{l}</span></div>
   return (
@@ -186,6 +187,21 @@ function IndexSection() {
         </div>
         {auto('keywords.enabled', autoKw, 'Generate automatically',
           'Files that get content (new uploads, re-extractions) get keywords in the background, about one model call per file. Off: nothing runs unless you press Generate now or use a file\'s edit page.')}
+      </section>
+      <section class="card">
+        <div class="row"><h2 class="grow">Embeddings</h2><span class="meta">{emb.running ? 'Generating…' : emb.paused ? 'Paused' : emb.todo ? (autoEmb || emb.requested ? `${emb.todo} waiting` : `${emb.todo} without embeddings`) : 'All done'}</span></div>
+        <p class="meta">Dense vectors for semantic and hybrid search, built from each file's extracted content and keywords in its own low-memory background job.
+          Provider, model and dimensions are under <a href={href('settings', {}, 'llm')}>Models</a>.{emb.model ? ` Active: ${emb.model}.` : ''}</p>
+        <div class="stats">{stat(emb.todo, 'Waiting')}{stat(emb.done, 'Embedded')}{stat(emb.error, 'Failed')}</div>
+        {emb.running && (emb.done || 0) + (emb.todo || 0) > 0 && <Progress label="Embedding progress" done={emb.done || 0} total={(emb.done || 0) + (emb.todo || 0)} />}
+        <div class="row">
+          <Btn kind="p" icon={<Ic.IPlay size={14} />} disabled={emb.running || !emb.todo} onClick={() => call('/api/embeddings/generate', { scope: 'todo' }, 'Generating embeddings')}>{autoEmb ? 'Resume' : 'Generate now'}</Btn>
+          <Btn icon={<Ic.IPause size={14} />} disabled={!emb.running && (emb.paused || (!autoEmb && !emb.requested))} onClick={() => call('/api/stop', { kind: 'embeddings' }, 'Embeddings paused')}>Pause</Btn>
+          <Btn disabled={!emb.error} onClick={() => call('/api/embeddings/generate', { scope: 'errors' }, 'Retrying failed embeddings')}>Retry failed</Btn>
+          <Btn onClick={async () => { if (await confirm('Re-embed all files', 'Every file with content is embedded again in the background. Existing vectors stay searchable until replaced.', { ok: 'Re-embed' })) call('/api/embeddings/generate', { scope: 'all' }, 'Queued') }}>Re-embed all…</Btn>
+        </div>
+        {auto('embeddings.enabled', autoEmb, 'Generate automatically',
+          'New and changed files with content get embedded sequentially in small batches. Off by default: nothing runs unless you press Generate now.')}
       </section>
       <section class="card">
         <div class="row"><h2 class="grow">Thumbnails</h2><span class="meta">{s.busy === 'thumbs' ? 'Generating…' : s.thumbs_paused && s.thumbs_pending ? 'Paused' : s.thumbs_pending ? `${s.thumbs_pending} waiting` : 'All done'}</span></div>

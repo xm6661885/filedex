@@ -13,8 +13,7 @@ from . import db, llm
 
 PLACEHOLDERS = "{content} {name} {path} {max}"
 MAX_LEN = 60
-# connection-level failures (DNS, refused, timeout): the file isn't at fault, so not an error row
-UNREACHABLE = re.compile(r"URLError|ConnectionError|ConnectionRefused|timed out|Name or service|No address associated")
+UNREACHABLE = llm.UNREACHABLE
 TODO = ("FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.is_dir=0 AND f.kw_status IS NULL "
         "AND f.status IN ('done','manual') AND fts.body!=''")
 

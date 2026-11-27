@@ -47,11 +47,13 @@ def _file_path(req):
 @route("GET", "/api/search", scoped=True)
 def search(req):
     flt = req.filters(req.query)
+    mode = req.q("mode", "text")
     con = ro()
     try:
         res = db.search(con, req.q("q", ""), sort=req.q("sort", "rank"), limit=req.qint("limit", 50, 1, 500),
                         offset=req.qint("offset", 0, 0), count_cap=req.qint("count", 0, 0, 100000),
-                        with_tags=req.q("tags", "1") != "0", with_keywords=req.q("keywords", "1") != "0", **flt)
+                        with_tags=req.q("tags", "1") != "0", with_keywords=req.q("keywords", "1") != "0",
+                        mode=mode, cfg=S.cfg, **flt)
     finally:
         con.close()
     rows = res[0] if isinstance(res, tuple) else res
@@ -428,6 +430,24 @@ def keywords_generate(req):
     S.keywords_paused = False
     S.keywords_requested = True  # run batches even when automatic generation is off
     S.kw_wake.set()
+    return {"ok": True, "count": n}
+
+
+@route("POST", "/api/embeddings/generate")
+def embeddings_generate(req):
+    """{scope: todo|errors|all} re-queues files (todo re-queues nothing) and starts background
+    embedding batches even when automatic generation is off."""
+    from .. import embeddings
+    con = rw()
+    try:
+        scope = req.b("scope") or "errors"
+        n = embeddings.todo(con) if scope == "todo" else embeddings.requeue(con, scope)
+        con.commit()
+    finally:
+        con.close()
+    S.embeddings_paused = False
+    S.embeddings_requested = True
+    S.emb_wake.set()
     return {"ok": True, "count": n}
 
 

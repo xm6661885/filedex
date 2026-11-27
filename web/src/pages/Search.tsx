@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'preact/hooks'
 import { get } from '../lib/api'
-import { filterObj, filterQuery, pageSize, SORTS } from '../lib/query'
+import { filterObj, filterQuery, pageSize, SEARCH_MODES, SORTS } from '../lib/query'
 import { href, route, setParams } from '../lib/router'
 import { filesVer, refreshVer, status, storageInfo, tagsVer } from '../lib/store'
 import type { FileRow } from '../lib/types'
@@ -19,6 +19,7 @@ export function SearchPage() {
   const p = route.value.params
   const q = p.get('q') || ''
   const sort = p.get('sort') || 'rank'
+  const mode = p.get('mode') || 'text'
   const landing = !(q || p.getAll('tag').length || p.get('ext') || p.get('untagged'))
   const [grid, setGrid] = useGrid()
   return (
@@ -27,7 +28,9 @@ export function SearchPage() {
         {landing ? <h1 class="brand-xl">filedex</h1> : null}
         <SearchBox big={landing} value={q} placeholder="Search names, paths and contents"
           onSearch={(v) => landing ? (v && setParams({ q: v })) : setParams({ q: v || null, page: null }, true)} />
-        {landing ? <LandingExtra /> : <>
+        {landing ? <LandingExtra mode={mode} /> : <>
+          <select value={mode} onChange={(e) => setParams({ mode: e.currentTarget.value === 'text' ? null : e.currentTarget.value, page: null }, true)} aria-label="Search mode">
+            {SEARCH_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
           <select value={sort} onChange={(e) => setParams({ sort: e.currentTarget.value, page: null }, true)} aria-label="Sort">
             {SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
           <IconBtn label={grid ? 'List view' : 'Grid view'} onClick={() => setGrid(!grid)}>{grid ? <Ic.IList /> : <Ic.IGrid />}</IconBtn>
@@ -38,11 +41,16 @@ export function SearchPage() {
   )
 }
 
-function LandingExtra() {
+function LandingExtra({ mode }: { mode: string }) {
   const s = storageInfo.value, st = status.value
+  const hasEmb = !!(st?.embeddings?.done || mode !== 'text')
   return (
     <>
       <p class="meta center small">Spaces = all words · <code>-word</code> excludes · <code>a|b</code> either · <code>"exact phrase"</code></p>
+      {hasEmb && <div class="row center small" style={{ justifyContent: 'center' }}>
+        <label class="meta">Mode <select value={mode} onChange={(e) => setParams({ mode: e.currentTarget.value === 'text' ? null : e.currentTarget.value }, true)} aria-label="Search mode">
+          {SEARCH_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></label>
+      </div>}
       <div class="landing-stats meta">
         {st && <span>{st.files.toLocaleString()} files indexed</span>}
         {!!s?.inbox.files && <a href={href('files', { cat: 'Inbox' })}><Ic.IInbox size={14} /> {s.inbox.files} in Inbox</a>}
