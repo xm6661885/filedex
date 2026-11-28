@@ -187,6 +187,14 @@
 .search-page .toolbar { margin: 0 0 10px; }
 .search-list { max-width: 900px; }
 
+/* Search mode pill tabs */
+.mode-tabs { display: inline-flex; border: 1px solid var(--line-strong); border-radius: var(--r-s); overflow: hidden; flex-shrink: 0; }
+.mode-tab { padding: 5px 12px; min-height: 32px; border: 0; background: none; color: var(--text-2); cursor: pointer; font: inherit; font-size: 13px; transition: background .12s, color .12s; white-space: nowrap; }
+.mode-tab:hover:not(.on) { background: var(--hover); color: var(--text); }
+.mode-tab.on { background: var(--accent); color: #fff; font-weight: 500; }
+.mode-tab + .mode-tab { border-left: 1px solid var(--line-strong); }
+@media (prefers-color-scheme: dark) { .mode-tab.on { color: #2a1219; } }
+
 .trow { position: relative; }
 @media (hover: none) {
   .trow { min-height: 46px; }

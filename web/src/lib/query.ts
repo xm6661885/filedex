@@ -1,10 +1,16 @@
 // URL params <-> API filter params for the library views.
 
 import type { Q } from './api'
+import { status } from './store'
 import { tagList } from './util'
 
 export const SORTS: [string, string][] = [['mtime', 'Newest'], ['name', 'Name'], ['size', 'Largest'], ['rank', 'Relevance']]
 export const SEARCH_MODES: [string, string][] = [['text', 'Text'], ['hybrid', 'Hybrid'], ['semantic', 'Semantic']]
+
+/** The configured default search mode from the server, falling back to 'text'. */
+export function defaultMode(): string {
+  return status.value?.default_mode || 'text'
+}
 
 export function filterQuery(p: URLSearchParams, withCat = true): Q {
   const q: Q = {}

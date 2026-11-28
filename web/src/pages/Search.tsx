@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'preact/hooks'
 import { get } from '../lib/api'
-import { filterObj, filterQuery, pageSize, SEARCH_MODES, SORTS } from '../lib/query'
+import { filterObj, filterQuery, pageSize, SEARCH_MODES, SORTS, defaultMode } from '../lib/query'
 import { href, route, setParams } from '../lib/router'
 import { filesVer, refreshVer, status, storageInfo, tagsVer } from '../lib/store'
 import type { FileRow } from '../lib/types'
@@ -13,13 +13,25 @@ import { TagFacets } from '../components/TagFacets'
 import { Empty, IconBtn, Loading } from '../components/ui'
 import { SearchBox, useGrid } from './Files'
 
+function ModeTabs({ value, onChange }: { value: string; onChange: (m: string) => void }) {
+  return (
+    <div class="mode-tabs" role="group" aria-label="Search mode">
+      {SEARCH_MODES.map(([k, l]) => (
+        <button key={k} class={cls('mode-tab', value === k && 'on')} onClick={() => onChange(k)} type="button">
+          {l}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 // The landing and results views share one tree shape so the SearchBox keeps its instance (and the
 // focused input, hence the phone keyboard) when the first search switches from one to the other.
 export function SearchPage() {
   const p = route.value.params
   const q = p.get('q') || ''
   const sort = p.get('sort') || 'rank'
-  const mode = p.get('mode') || 'text'
+  const mode = p.get('mode') || defaultMode()
   const landing = !(q || p.getAll('tag').length || p.get('ext') || p.get('untagged'))
   const [grid, setGrid] = useGrid()
   return (
@@ -29,8 +41,7 @@ export function SearchPage() {
         <SearchBox big={landing} value={q} placeholder="Search names, paths and contents"
           onSearch={(v) => landing ? (v && setParams({ q: v })) : setParams({ q: v || null, page: null }, true)} />
         {landing ? <LandingExtra mode={mode} /> : <>
-          <select value={mode} onChange={(e) => setParams({ mode: e.currentTarget.value === 'text' ? null : e.currentTarget.value, page: null }, true)} aria-label="Search mode">
-            {SEARCH_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+          <ModeTabs value={mode} onChange={(m) => setParams({ mode: m === defaultMode() ? null : m, page: null }, true)} />
           <select value={sort} onChange={(e) => setParams({ sort: e.currentTarget.value, page: null }, true)} aria-label="Sort">
             {SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
           <IconBtn label={grid ? 'List view' : 'Grid view'} onClick={() => setGrid(!grid)}>{grid ? <Ic.IList /> : <Ic.IGrid />}</IconBtn>
@@ -47,10 +58,11 @@ function LandingExtra({ mode }: { mode: string }) {
   return (
     <>
       <p class="meta center small">Spaces = all words · <code>-word</code> excludes · <code>a|b</code> either · <code>"exact phrase"</code></p>
-      {hasEmb && <div class="row center small" style={{ justifyContent: 'center' }}>
-        <label class="meta">Mode <select value={mode} onChange={(e) => setParams({ mode: e.currentTarget.value === 'text' ? null : e.currentTarget.value }, true)} aria-label="Search mode">
-          {SEARCH_MODES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></label>
-      </div>}
+      {hasEmb && (
+        <div class="row center" style={{ justifyContent: 'center', margin: '10px 0 0' }}>
+          <ModeTabs value={mode} onChange={(m) => setParams({ mode: m === defaultMode() ? null : m }, true)} />
+        </div>
+      )}
       <div class="landing-stats meta">
         {st && <span>{st.files.toLocaleString()} files indexed</span>}
         {!!s?.inbox.files && <a href={href('files', { cat: 'Inbox' })}><Ic.IInbox size={14} /> {s.inbox.files} in Inbox</a>}

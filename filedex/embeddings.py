@@ -6,18 +6,37 @@ queries join directly with db._build()'s structural filters). `sqlite-vec` is lo
 only when a semantic/hybrid query runs.
 files.emb_status: NULL = to do (once body or kw is non-empty) | done | error.
 When a body changes, embeddings are cleared (indexer.reset_embeddings) and rebuilt next run.
+
+image_input (cfg.embeddings.image_input):
+  When True and the embedding model accepts images, image files whose body is empty are
+  embedded by passing a base64 JPEG of their cached 320px thumbnail as an image_url input
+  instead of text. Requires an OpenAI-compatible /embeddings endpoint that accepts
+  {"input": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}]}.
+  Image files that also have text body (e.g. AI descriptions) still use text as usual so
+  their text and image semantics are combined via keywords appended to the text chunk.
 """
-import array, math, sys
+import array, base64, math, os, sys
 
 from . import db, llm
 
+# Text-only queue: files with extracted body or keywords.
 TODO = ("FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.is_dir=0 AND f.emb_status IS NULL "
         "AND f.status IN ('done','manual') AND (fts.body!='' OR fts.kw!='')")
+
+# Image-input queue: image files with no text body AND no keywords yet.
+# Used when image_input is enabled; joined with TODO via UNION in todo()/run().
+_TODO_IMG = ("FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.is_dir=0 AND f.emb_status IS NULL "
+             "AND f.status IN ('done','manual') AND fts.body='' AND fts.kw='' "
+             "AND f.ext IN ('.jpg','.jpeg','.png','.webp','.gif','.bmp','.tif','.tiff','.heic','.heif','.avif')")
 
 
 # ---------------------------------------------------------------- config / check
 def opts(cfg):
     return cfg.get("embeddings") or {}
+
+
+def image_input_enabled(cfg):
+    return bool(opts(cfg).get("image_input"))
 
 
 def settings(cfg):
@@ -143,12 +162,19 @@ def pack(vec, dim):
 
 
 # ---------------------------------------------------------------- storage
-def todo(con):
-    return con.execute("SELECT count(*) " + TODO).fetchone()[0]
+def _todo_sql(cfg):
+    """Combined TODO query depending on whether image_input is enabled."""
+    if image_input_enabled(cfg):
+        return f"FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.is_dir=0 AND f.emb_status IS NULL AND f.status IN ('done','manual') AND (fts.body!='' OR fts.kw!='' OR f.ext IN ('.jpg','.jpeg','.png','.webp','.gif','.bmp','.tif','.tiff','.heic','.heif','.avif'))"
+    return TODO
 
 
-def counts(con):
-    out = {"todo": todo(con), "model": db.get_meta(con, "emb_model") or ""}
+def todo(con, cfg=None):
+    return con.execute("SELECT count(*) " + _todo_sql(cfg or {})).fetchone()[0]
+
+
+def counts(con, cfg=None):
+    out = {"todo": todo(con, cfg), "model": db.get_meta(con, "emb_model") or ""}
     out.update({k or "none": v for k, v in con.execute(
         "SELECT emb_status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 AND emb_status IS NOT NULL GROUP BY 1")})
     return out
@@ -188,10 +214,33 @@ def save(con, fid, indexed_at, blobs=None, err=None):
     return ok
 
 
+# ---------------------------------------------------------------- image helpers
+def _thumb_b64(cfg, fid, mtime, ext):
+    """Return base64-encoded JPEG bytes of the cached 320px thumbnail, or None if missing."""
+    from . import thumbs
+    if not thumbs.has_thumb(ext):
+        return None
+    _, path = thumbs.cache_path(cfg, fid, thumbs.GRID, mtime)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+
+def _image_input(b64):
+    """One image_url input item for an OpenAI-compatible /embeddings endpoint."""
+    return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+
+
 # ---------------------------------------------------------------- batch phase (sequential, low memory)
 def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
     """Embed files sequentially in small chunk batches, newest first. Never holds the DB write
-    lock while waiting on the model. Returns stats (+ 'left' to do)."""
+    lock while waiting on the model. Returns stats (+ 'left' to do).
+
+    When image_input is enabled (cfg.embeddings.image_input), image files with no extracted
+    text are embedded by passing their cached thumbnail as an image_url instead of text.
+    Files that have text body are always embedded as text (image semantics come via kw/body).
+    """
     msg = check(cfg, force)
     if msg:
         return {"embeddings_skipped": msg} if force or opts(cfg).get("enabled") else {}
@@ -199,6 +248,7 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
     e = opts(cfg)
     s = settings(cfg)
     dim = dim_of(cfg)
+    use_img = image_input_enabled(cfg)
     chunk_chars = max(100, int(e.get("chunk_chars") or 1500))
     max_chunks = max(1, int(e.get("max_chunks") or 3))
     batch_chunks = max(1, int(e.get("batch") or 8))
@@ -209,12 +259,13 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
     down = None
 
     def flush_batch(items):
+        """items: [(row_dict, chunks)] where each chunk is either a str or an image_url dict."""
         nonlocal done, errors, down
         if not items:
             return
-        texts = [t for _, chunks in items for t in chunks]
+        inputs = [t for _, chunks in items for t in chunks]
         try:
-            vecs = llm.embed(s, texts, dimensions=dim)
+            vecs = llm.embed(s, inputs, dimensions=dim)
             pos = 0
             for r, chunks in items:
                 blobs = [pack(v, dim) for v in vecs[pos:pos + len(chunks)]]
@@ -222,7 +273,8 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
                 save(con, r["id"], r["indexed_at"], blobs)
                 done += 1
                 if trace:
-                    trace(f"[embeddings] {r['path']} ({len(blobs)} chunks)")
+                    img_note = " [image]" if chunks and not isinstance(chunks[0], str) else ""
+                    trace(f"[embeddings] {r['path']} ({len(blobs)} chunk{img_note})")
             del vecs
             con.commit()
             return
@@ -247,14 +299,15 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
             if down:
                 break
 
+    todo_sql = _todo_sql(cfg)
     batch, batch_len = [], 0
     while not (stop and stop.is_set()) and not down:
         page_lim = 16 if not limit else min(16, limit - processed)
         if page_lim <= 0:
             break
         rows = con.execute(
-            f"SELECT f.id, f.path, f.name, f.indexed_at, substr(fts.body,1,{body_cap}) AS body, fts.kw {TODO} "
-            "AND f.id<? ORDER BY f.id DESC LIMIT ?", (last_id, page_lim)).fetchall()
+            f"SELECT f.id, f.path, f.name, f.ext, f.mtime, f.indexed_at, substr(fts.body,1,{body_cap}) AS body, fts.kw "
+            f"{todo_sql} AND f.id<? ORDER BY f.id DESC LIMIT ?", (last_id, page_lim)).fetchall()
         if not rows:
             break
         for r in rows:
@@ -263,6 +316,12 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
             last_id = r["id"]
             processed += 1
             chunks = doc_chunks(r["name"], r["body"], r["kw"], cfg)
+            if use_img:
+                # Append image chunk alongside any text chunks so both text and
+                # visual semantics are stored; the closest chunk wins at search time.
+                b64 = _thumb_b64(cfg, r["id"], r["mtime"], r["ext"])
+                if b64:
+                    chunks = (chunks or []) + [_image_input(b64)]
             if not chunks:
                 save(con, r["id"], r["indexed_at"], [])
                 done += 1
@@ -285,7 +344,7 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
     con.commit()
     if log and (done or errors):
         log(f"embeddings: {done} done, {errors} errors")
-    out = {"embedded": done, "embed_errors": errors, "left": todo(con)}
+    out = {"embedded": done, "embed_errors": errors, "left": todo(con, cfg)}
     if down:
         out["embeddings_unreachable"] = down[:300]
     return out

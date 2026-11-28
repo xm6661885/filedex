@@ -47,7 +47,8 @@ def _file_path(req):
 @route("GET", "/api/search", scoped=True)
 def search(req):
     flt = req.filters(req.query)
-    mode = req.q("mode", "text")
+    default_mode = (S.cfg.get("search") or {}).get("default_mode") or "text"
+    mode = req.q("mode", default_mode)
     con = ro()
     try:
         res = db.search(con, req.q("q", ""), sort=req.q("sort", "rank"), limit=req.qint("limit", 50, 1, 500),

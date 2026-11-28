@@ -23,11 +23,11 @@ def status(req):
         st["thumbs_pending"] = st["thumbs"]["pending"]
         st["keywords"] = {**keywords.counts(con), "enabled": bool((S.cfg.get("keywords") or {}).get("enabled"))}
         # Lazy counts query: avoid importing embeddings/sqlite_vec during normal status polls.
-        emb_todo = con.execute("SELECT count(*) FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL "
-                               "AND f.is_dir=0 AND f.emb_status IS NULL AND f.status IN ('done','manual') "
-                               "AND (fts.body!='' OR fts.kw!='')").fetchone()[0]
+        from .. import embeddings as _emb
+        emb_todo = _emb.todo(con, S.cfg)
         emb_st = {"todo": emb_todo, "model": db.get_meta(con, "emb_model") or "",
-                  "enabled": bool((S.cfg.get("embeddings") or {}).get("enabled"))}
+                  "enabled": bool((S.cfg.get("embeddings") or {}).get("enabled")),
+                  "image_input": bool((S.cfg.get("embeddings") or {}).get("image_input"))}
         emb_st.update({k or "none": v for k, v in con.execute(
             "SELECT emb_status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 AND emb_status IS NOT NULL GROUP BY 1")})
         st["embeddings"] = emb_st
@@ -49,6 +49,7 @@ def status(req):
     st["embeddings"]["requested"] = S.embeddings_requested
     st["embeddings"]["running"] = S.embeddings_running
     st["thumbs_paused"] = S.thumbs_paused
+    st["default_mode"] = (S.cfg.get("search") or {}).get("default_mode") or "text"
     return st
 
 

@@ -81,7 +81,8 @@ export interface Status {
   extract_paused: boolean
   thumbs_paused?: boolean
   keywords?: { enabled: boolean; todo: number; done?: number; error?: number; manual?: number; paused: boolean; requested: boolean; running: boolean }
-  embeddings?: { enabled: boolean; todo: number; done?: number; error?: number; model?: string; paused: boolean; requested: boolean; running: boolean }
+  embeddings?: { enabled: boolean; image_input?: boolean; todo: number; done?: number; error?: number; model?: string; paused: boolean; requested: boolean; running: boolean }
+  default_mode?: string
   last_error: string | null
   by_status: Record<string, number>
   total_size: number

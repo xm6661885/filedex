@@ -91,10 +91,14 @@ DEFAULT = {
                            "可补充常用同义词或中英文对照。只输出 JSON 字符串数组，例如 [\"关键词1\", \"关键词2\"]。\n\n"
                            "文件名：{name}\n内容：\n{content}"},
     # Semantic search embeddings from extracted content (filedex/embeddings.py).
+    # image_input: pass image thumbnails to a vision-capable embedding model for image files
+    # that have no text body (e.g. photos without an AI description).
     "embeddings": {"enabled": False, "provider": "", "model": "", "dim": 512,
                    "chunk_chars": 1500, "max_chunks": 3, "batch": 8,
                    "query_instruction": "Given a search query, retrieve files whose content matches it",
-                   "hybrid_k": 60},
+                   "hybrid_k": 60, "image_input": False},
+    # Default search mode for the web UI and CLI: text | hybrid | semantic.
+    "search": {"default_mode": "text"},
     # Agent → SQL: the model writes a read-only SQLite query from a description (web/api_advanced.py).
     # prompt = system prompt; placeholders {schema} (CREATE statements) {now} (unix time)
     "query": {"provider": "xm-agent", "model": "", "max_output_tokens": 2000, "temperature": None,

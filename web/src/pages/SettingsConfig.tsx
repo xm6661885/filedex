@@ -91,6 +91,7 @@ export function LlmSection() {
       <SuggestCard k={cfg.suggest || {}} set={(patch) => setUser('suggest', patch)} />
       <KeywordsCard k={cfg.keywords || {}} set={(patch) => setUser('keywords', patch)} />
       <EmbeddingsCard k={cfg.embeddings || {}} set={(patch) => setUser('embeddings', patch)} />
+      <SearchCard k={cfg.search || {}} set={(patch) => setCfg({ ...cfg, search: { ...(cfg.search || {}), ...patch } })} />
       <QueryCard k={cfg.query || {}} set={(patch) => setUser('query', patch)} />
       <div class="row sticky-act"><Btn kind="p" busy={busy} onClick={doSave}>Save settings</Btn></div>
     </>
@@ -146,6 +147,24 @@ function EmbeddingsCard({ k, set }: { k: any; set: (patch: any) => void }) {
       </div>
       <label class="field">Query instruction <span class="meta">(for asymmetric models like Qwen3; empty = raw query)</span>
         <input value={k.query_instruction ?? ''} onInput={(e) => set({ query_instruction: e.currentTarget.value })} /></label>
+      <label class="ck" style={{ marginTop: 10 }}><input type="checkbox" checked={!!k.image_input} onChange={(e) => set({ image_input: e.currentTarget.checked })} />
+        <span>Image input <span class="meta small">— pass thumbnail to a vision-capable embedding model for every image file (alongside any text chunks)</span></span></label>
+    </section>
+  )
+}
+
+function SearchCard({ k, set }: { k: any; set: (patch: any) => void }) {
+  return (
+    <section class="card"><h2>Search</h2>
+      <p class="meta">Default search mode used in the web UI when no mode is selected in the URL.
+        Switch to Hybrid or Semantic after embeddings have been generated for most files.</p>
+      <label class="field inline">Default mode
+        <select value={k.default_mode || 'text'} onChange={(e) => set({ default_mode: e.currentTarget.value })}>
+          <option value="text">Text — full-text BM25 (always works, no embeddings needed)</option>
+          <option value="hybrid">Hybrid — text + vector, RRF-fused (recommended once embeddings are done)</option>
+          <option value="semantic">Semantic — vector only (pure meaning search)</option>
+        </select>
+      </label>
     </section>
   )
 }
