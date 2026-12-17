@@ -40,7 +40,6 @@ export const tagList = (v: string) => String(v || '').split(/[,，\n]/).map((x) 
 export const leaf = (name: string) => name.split('/').pop() || name
 export const parentOf = (name: string) => (name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '')
 export const srcLabel = (s: string) => (s === 'manual' ? 'Manual' : s === 'import' ? 'Import' : s === 'llm' ? 'AI' : s.startsWith('rule:') ? 'Rule' : s)
-export const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
 
 export function rate(bps: number) { return hs(bps) + '/s' }
 export function eta(sec: number) {

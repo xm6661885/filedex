@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { get, post } from './lib/api'
 import { go, href, route } from './lib/router'
-import { authed, loadStorage, loadTagNames, pollStatus, refreshAll, status } from './lib/store'
+import { authed, loadStorage, loadTagNames, pollStatus, refreshAll, status, toast } from './lib/store'
 import { folderDone, folderTags, fromDrop, fromPicker, upOpen, uploads } from './lib/uploads'
 import { askFolderTags, folderUploaded } from './components/BulkModals'
 import { cls } from './lib/util'
@@ -10,6 +10,7 @@ import { Btn, DialogHost, IconBtn, MenuHost, Spinner, Toasts, TopProgress } from
 import { UploadPanel } from './components/UploadPanel'
 import { Sidebar, side } from './pages/Sidebar'
 import { SearchPage } from './pages/Search'
+import { DashboardPage } from './pages/Dashboard'
 import { FilesPage } from './pages/Files'
 import { TagsPage } from './pages/Tags'
 import { SettingsPage } from './pages/Settings'
@@ -54,20 +55,24 @@ const Logo = () => (
   <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect x="3" y="6" width="26" height="21" rx="5" fill="var(--accent)" /><circle cx="15" cy="17.5" r="4" fill="none" stroke="#fff" stroke-width="2.2" /><path d="m18 20.5 3.2 3.2" stroke="#fff" stroke-width="2.2" stroke-linecap="round" /></svg>
 )
 
+function StorageChip() {
+  if (status.value?.storage_available !== false) return null
+  return <button type="button" class="chip-btn warn" onClick={() => toast('Storage path is not mounted. Browsing and searching the index still work, while uploads and file operations are paused.', 'error', { ms: 6000 })} title="Storage path is disconnected">
+    <Ic.IDisc size={14} />Storage offline</button>
+}
+
 function JobChip() {
   const s = status.value
   if (!s) return null
-  // extraction/thumbnails share one slot (s.busy); keywords run in their own, so both can show
-  const parts: string[] = []
+  let txt = ''
   let spin = false
-  if (s.busy === 'sync') parts.push('Syncing')
-  else if (s.busy === 'index') parts.push(s.pending ? `Extracting · ${s.pending} left` : 'Extracting')
-  else if (s.busy === 'thumbs') parts.push(`Thumbnails · ${s.thumbs_pending} left`)
-  else if (s.busy) parts.push(({ rebalance: 'Re-sorting', suggest: 'Suggesting tags', organize: 'Organizing' } as any)[s.busy] || s.busy)
-  else if (s.pending && s.extract_paused) parts.push(`${s.pending} waiting to extract`)
-  if (s.busy) spin = true
-  if (s.keywords?.running) { parts.push(`Keywords · ${s.keywords.todo} left`); spin = true }
-  const txt = parts.join(' · ')
+  if (s.busy === 'sync') { txt = 'Syncing'; spin = true }
+  else if (s.busy === 'index') { txt = s.pending ? `Extracting · ${s.pending} left` : 'Extracting'; spin = true }
+  else if (s.busy === 'thumbs') { txt = `Thumbnails · ${s.thumbs_pending} left`; spin = true }
+  else if (s.busy === 'keywords') { txt = `Keywords · ${s.keywords?.todo ?? 0} left`; spin = true }
+  else if (s.busy === 'embeddings') { txt = `Embeddings · ${s.embeddings?.todo ?? 0} left`; spin = true }
+  else if (s.busy) { txt = ({ rebalance: 'Re-sorting', suggest: 'Suggesting tags', organize: 'Organizing' } as any)[s.busy] || s.busy; spin = true }
+  else if (s.pending && s.extract_paused) txt = `${s.pending} waiting to extract`
   if (!txt) return null
   return <button type="button" class="chip-btn" onClick={() => go(href('settings', {}, 'index'))} title="Background work">
     {spin ? <Spinner size={12} /> : <Ic.IPause size={14} />}{txt}</button>
@@ -97,7 +102,7 @@ function Shell() {
     setTimeout(() => document.addEventListener('click', off, { once: true }), 0)
     return () => document.removeEventListener('click', off)
   }, [upMenu])
-  const lib = r.view === 'search' || r.view === 'files'
+  const lib = r.view === 'search' || r.view === 'files' || r.view === 'dashboard'
   const refresh = () => { setSpinning(true); refreshAll(); setTimeout(() => setSpinning(false), 700) }
   const nav = (v: typeof r.view, label: string, Icon: any) => (
     <a href={href(v === 'files' ? 'search' : v)} aria-current={(v === 'files' ? lib : r.view === v) ? 'page' : undefined}><Icon size={17} /><span>{label}</span></a>
@@ -112,10 +117,15 @@ function Shell() {
           {nav('files', 'Library', Ic.IFiles)}{nav('agent', 'Agent', Ic.IAgent)}{nav('tags', 'Tags', Ic.ITag)}{nav('settings', 'Settings', Ic.ISettings)}
         </nav>
         <span class="grow" />
+        <StorageChip />
         <JobChip />
         <IconBtn label="Refresh" onClick={refresh} class={cls(spinning && 'spinning')}><Ic.IRefresh /></IconBtn>
         <div class="upwrap">
-          <Btn kind="p" icon={<Ic.IUpload size={16} />} onClick={(e) => { e.stopPropagation(); setUpMenu(!upMenu) }} aria-haspopup="menu" aria-expanded={upMenu}>Upload</Btn>
+          <Btn kind="p" icon={<Ic.IUpload size={16} />} onClick={(e) => {
+            e.stopPropagation()
+            if (status.value?.storage_available === false) { toast('Storage is disconnected — cannot upload right now', 'error'); return }
+            setUpMenu(!upMenu)
+          }} aria-haspopup="menu" aria-expanded={upMenu}>Upload</Btn>
           {upMenu && <div class="ctx up-menu" role="menu">
             <p class="meta up-note"><Ic.IInbox size={14} /> Uploads go to the <b>Inbox</b>. File them into categories from there.</p>
             <button type="button" role="menuitem" onClick={() => fpick.current!.click()}><Ic.IFile /><span>Files…</span></button>
@@ -131,6 +141,7 @@ function Shell() {
       {lib && sideOpen && <div class="scrim" onClick={() => setSideOpen(false)} />}
       <main class="main" id="main">
         {r.view === 'search' && <SearchPage />}
+        {r.view === 'dashboard' && <DashboardPage />}
         {r.view === 'files' && <FilesPage />}
         {r.view === 'tags' && <TagsPage />}
         {r.view === 'settings' && <SettingsPage />}

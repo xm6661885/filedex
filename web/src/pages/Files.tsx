@@ -2,7 +2,7 @@
 // Inbox (file things into categories), Trash, and whole-folder categories browsed as folders.
 
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { get, post } from '../lib/api'
+import { get, post, streamSearch } from '../lib/api'
 import { filterObj, filterQuery, pageSize, SEARCH_MODES, SORTS } from '../lib/query'
 import { go, href, route, setParams } from '../lib/router'
 import { act, bumpFiles, filesVer, refreshVer, storageInfo, tagsVer } from '../lib/store'
@@ -11,7 +11,7 @@ import { cls, hs, leaf, tagList } from '../lib/util'
 import * as Ic from '../components/icons'
 import { Results, type Mode } from '../components/Results'
 import { TagFacets } from '../components/TagFacets'
-import { CatSelect, defCat, organize, organizeModal, bulkTags } from '../components/BulkModals'
+import { CatSelect, defCat, organize, organizeAll, bulkTags } from '../components/BulkModals'
 import { Btn, Empty, IconBtn, Loading, TagInput, confirm } from '../components/ui'
 import { CAT_ICON, TRASH } from './Sidebar'
 import { SqlPanel } from '../components/SqlPanel'
@@ -32,7 +32,9 @@ export function FilesPage() {
   const [rows, setRows] = useState<FileRow[] | null>(null)
   const [total, setTotal] = useState(0)
   const [err, setErr] = useState('')
+  const [stage, setStage] = useState('Loading')
   const [adv, setAdv] = useState(false)
+  const [filingAll, setFilingAll] = useState(false)
   const info = storageInfo.value
   const catInfo = info?.categories.find((c) => c.name === cat)
   const tags = p.getAll('tag'), direct = p.get('direct'), untagged = !!p.get('untagged'), kws = p.getAll('keyword')
@@ -41,16 +43,27 @@ export function FilesPage() {
   const mode: Mode = cat === TRASH ? 'trash' : cat === 'Inbox' && !narrowed && !p.get('dir') ? 'inbox' : (catInfo?.dirs || cat === 'Inbox') && !narrowed ? 'dir' : 'search'
   const flt = filterQuery(p)
   const dataKey = JSON.stringify([mode, q, sort, page, ps, flt, p.get('dir')])
+  const prevKey = useRef('')
   useEffect(() => {
     if (mode === 'dir' && !info) return
     const ac = new AbortController(), off = (page - 1) * ps
-    const o = { signal: ac.signal }
+    const fresh = prevKey.current !== dataKey
+    prevKey.current = dataKey
+    const smode = String(flt.mode || 'text')
+    const useStream = mode === 'search' && (smode === 'hybrid' || smode === 'semantic') && !!q.trim()
+    if (fresh) {
+      setRows(null); setErr('')
+      setStage(useStream ? (smode === 'semantic' ? 'Encoding query with model' : 'Searching text index') : q ? 'Searching' : 'Loading')
+    }
+    const o = { signal: ac.signal, quiet: fresh }
     const s = sort === 'rank' && !q ? 'mtime' : sort
     const job = mode === 'inbox' ? get('/api/inbox', { sort: s === 'rank' ? 'mtime' : s, limit: ps, offset: off }, o).then((r) => [r.items.map((x: any) => ({ ...x, category: 'Inbox' })), r.total])
       : mode === 'trash' ? get('/api/trash', { limit: ps, offset: off }, o).then((r) => [r.items.map((x: any) => ({ ...x, path: x.trash_from })), r.total])
       : mode === 'dir' ? get('/api/ls', { path: p.get('dir') || info!.root + '/' + cat, sort: s === 'rank' ? 'name' : s, limit: ps, offset: off }, o)
         .then((r) => [r.entries.map((x: any) => ({ ...x, category: cat })), r.total, r])
-      : get('/api/search', { ...flt, ...(tags.length || direct ? { fold: 1 } : {}), q, sort: s, limit: ps, offset: off, count: 100000 }, o).then((r) => [r.rows, r.total ?? r.rows.length])
+      : useStream
+        ? streamSearch({ ...flt, ...(tags.length || direct ? { fold: 1 } : {}), q, sort: s, limit: ps, offset: off, count: 100000 }, (_, label) => setStage(label), ac.signal).then((r: any) => [r.rows, r.total ?? r.rows.length])
+        : get('/api/search', { ...flt, ...(tags.length || direct ? { fold: 1 } : {}), q, sort: s, limit: ps, offset: off, count: 100000 }, o).then((r) => [r.rows, r.total ?? r.rows.length])
     job.then(([r, t, ls]: any) => { setRows(r); setTotal(t); setErr(''); setLs(ls || null) }).catch((e) => { if (e.name !== 'AbortError') setErr(e.message) })
     return () => ac.abort()
   }, [dataKey, filesVer.value, tagsVer.value, refreshVer.value, !!info])
@@ -70,7 +83,12 @@ export function FilesPage() {
           <span class="meta count">{rows ? total.toLocaleString() : ''}</span></h1>
         <span class="grow" />
         {mode === 'search' && total > 0 && <Btn icon={<Ic.ITag size={15} />} onClick={() => bulkTags({ rows: total <= (rows?.length || 0) ? rows! : [], bulk: { q, filters: filterObj(p), total } })}>Tag all {total.toLocaleString()}</Btn>}
-        {mode === 'inbox' && total > 0 && <Btn kind="p" onClick={() => organizeModal(rows || [])}>File all on this page…</Btn>}
+        {mode === 'inbox' && total > 0 && <Btn kind="p" busy={filingAll} onClick={async () => {
+          setFilingAll(true)
+          const r = await organizeAll()
+          setFilingAll(false)
+          if (r && page > 1) setParams({ page: null }, true)
+        }}>File all</Btn>}
         {mode === 'trash' && total > 0 && <Btn kind="danger" onClick={async () => {
           if (!(await confirm('Empty trash', `Permanently delete all ${total} items in Trash from disk. This can't be undone.`, { ok: 'Empty trash', danger: true, typed: 'empty' }))) return
           if (await act('Emptying trash', () => post('/api/trash/empty', { all: true }), 'Trash emptied')) bumpFiles()
@@ -93,9 +111,9 @@ export function FilesPage() {
       <Chips />
       {mode === 'search' && <TagFacets q={q} filters={flt} />}
       {mode === 'dir' && ls && <DirCrumbs base={info!.root + '/' + cat} path={ls.path} cat={cat} />}
-      {mode === 'inbox' && <p class="note"><Ic.IInbox size={16} /><span>Uploads wait here until you file them into a category folder. Use a row's <b>File</b> button for one item, or <b>File all on this page</b> (or select a few, then <b>File selected</b>) to review several at once and add tags.</span></p>}
-      {err ? <p class="err pad">{err}</p> : !rows ? <Loading /> :
-        <Results rows={rows} total={total} page={page} pages={pages} mode={mode} grid={mode !== 'trash' ? grid : false} highlight={!!q} showCat={!cat}
+      {mode === 'inbox' && <p class="note"><Ic.IInbox size={16} /><span>Uploads wait here until you file them into a category folder. Use a row's <b>File</b> button for one item, <b>File all</b> to file everything into its suggested category, or select a few to file them together.</span></p>}
+      {err ? <p class="err pad">{err}</p> : !rows ? <Loading label={stage} /> :
+        <Results rows={rows} total={total} page={page} pages={pages} mode={mode} grid={mode !== 'trash' ? grid : false} highlight={!!q} query={q} showCat={!cat}
           bulk={mode === 'search' ? { q, filters: filterObj(p) } : undefined}
           extra={mode === 'inbox' ? (r) => <InboxFile r={r} /> : undefined}
           sub={mode === 'trash' ? (r) => <div class="meta small">From {r.trash_from} · deleted {new Date((r.trashed || 0) * 1000).toLocaleDateString()}</div>

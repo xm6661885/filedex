@@ -1,6 +1,6 @@
 """Search, file details, directory listing, file streaming (Range), thumbnails, signed
 links, manual edits, single-file reindex, uploads."""
-import email.utils, hashlib, hmac, mimetypes, os, secrets, shutil, threading, time, urllib.parse
+import email.utils, hashlib, hmac, json, mimetypes, os, secrets, shutil, threading, time, urllib.parse
 
 from .. import db, keywords, storage, tags, thumbs, util
 from ..indexer import Indexer
@@ -49,12 +49,52 @@ def search(req):
     flt = req.filters(req.query)
     default_mode = (S.cfg.get("search") or {}).get("default_mode") or "text"
     mode = req.q("mode", default_mode)
+    q_text = req.q("q", "")
+    sort = req.q("sort", "rank")
+    limit = req.qint("limit", 50, 1, 500)
+    offset = req.qint("offset", 0, 0)
+    count_cap = req.qint("count", 0, 0, 100000)
+    with_tags = req.q("tags", "1") != "0"
+    with_kw = req.q("keywords", "1") != "0"
+    if req.q("stream") == "1":
+        req.send_response(200)
+        req.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        req.send_header("Cache-Control", "no-store")
+        req.send_header("X-Accel-Buffering", "no")
+        req.send_header("X-Content-Type-Options", "nosniff")
+        req.end_headers()
+        req.close_connection = True
+
+        def emit(ev):
+            req.wfile.write((json.dumps(ev, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+            req.wfile.flush()
+
+        con = ro()
+        try:
+            res = db.search(con, q_text, sort=sort, limit=limit, offset=offset, count_cap=count_cap,
+                            with_tags=with_tags, with_keywords=with_kw, mode=mode, cfg=S.cfg,
+                            on_stage=lambda stage, label: emit({"stage": stage, "label": label}), **flt)
+            rows = res[0] if isinstance(res, tuple) else res
+            for row in rows:
+                row["category"] = storage.category_of_path(S.cfg, row["path"])
+            payload = {"done": True, "rows": rows}
+            if isinstance(res, tuple):
+                payload["total"] = res[1]
+            emit(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            try:
+                emit({"error": str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}"})
+            except OSError:
+                pass
+        finally:
+            con.close()
+        return NOT_JSON
     con = ro()
     try:
-        res = db.search(con, req.q("q", ""), sort=req.q("sort", "rank"), limit=req.qint("limit", 50, 1, 500),
-                        offset=req.qint("offset", 0, 0), count_cap=req.qint("count", 0, 0, 100000),
-                        with_tags=req.q("tags", "1") != "0", with_keywords=req.q("keywords", "1") != "0",
-                        mode=mode, cfg=S.cfg, **flt)
+        res = db.search(con, q_text, sort=sort, limit=limit, offset=offset, count_cap=count_cap,
+                        with_tags=with_tags, with_keywords=with_kw, mode=mode, cfg=S.cfg, **flt)
     finally:
         con.close()
     rows = res[0] if isinstance(res, tuple) else res
@@ -94,14 +134,10 @@ def show(req):
         d["tags"] = tags.of_file(con, d["id"])
         d["suggestions"] = [x[0] for x in con.execute(
             "SELECT tag FROM tag_suggestions WHERE file_id=? AND state='pending' ORDER BY tag", (d["id"],))]
-        d["category"] = _category_of(d["path"])
+        d["category"] = storage.category_of_path(S.cfg, d["path"])
         return d
     finally:
         con.close()
-
-
-def _category_of(path):
-    return storage.category_of_path(S.cfg, path)
 
 
 @route("GET", "/api/ls", scoped=True)
@@ -258,16 +294,12 @@ def thumb(req):
     try:
         r = con.execute("SELECT id, path, ext, mtime, thumb_mtime, thumb_ok FROM files WHERE id=? AND is_dir=0",
                         (int(req.q("id")),)).fetchone()
+        if not r:
+            raise KeyError("not found")
+        if req.scope:
+            req.check_ids(con, [r["id"]])
     finally:
         con.close()
-    if not r:
-        raise KeyError("not found")
-    if req.scope:
-        con = ro()
-        try:
-            req.check_ids(con, [r["id"]])
-        finally:
-            con.close()
     p = resolve(r["path"])
     ext = os.path.splitext(p)[1].lower()
     if not thumbs.has_thumb(ext):
@@ -430,7 +462,8 @@ def keywords_generate(req):
         con.close()
     S.keywords_paused = False
     S.keywords_requested = True  # run batches even when automatic generation is off
-    S.kw_wake.set()
+    S.phase_backoff.pop("keywords", None)
+    S.wake.set()
     return {"ok": True, "count": n}
 
 
@@ -442,13 +475,14 @@ def embeddings_generate(req):
     con = rw()
     try:
         scope = req.b("scope") or "errors"
-        n = embeddings.todo(con) if scope == "todo" else embeddings.requeue(con, scope)
+        n = embeddings.todo(con, S.cfg) if scope == "todo" else embeddings.requeue(con, scope)
         con.commit()
     finally:
         con.close()
     S.embeddings_paused = False
     S.embeddings_requested = True
-    S.emb_wake.set()
+    S.phase_backoff.pop("embeddings", None)
+    S.wake.set()
     return {"ok": True, "count": n}
 
 

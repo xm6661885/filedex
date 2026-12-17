@@ -13,10 +13,6 @@ PROVIDER_KEYS = ("base_url", "api_key", "model", "token_limit_param", "timeout",
 UNREACHABLE = re.compile(r"URLError|ConnectionError|ConnectionRefused|timed out|Name or service|No address associated")
 
 
-def provider_names(cfg):
-    return list(cfg.get("llm", {}).get("providers", {}))
-
-
 def resolve(cfg, usage=None):
     """Merge provider settings with a usage section ({provider, model, extra_body, ...}).
     Usage-only keys (reasoning_effort, temperature, max_output_tokens...) pass through."""
@@ -130,16 +126,9 @@ def _decode_vec(v):
     return array.array("f", v)
 
 
-def embed(settings, texts, *, dimensions=None):
-    """POST /embeddings {model, input: texts}; same retry policy as chat.
-    Returns float32 array.array vectors in input order (sorted by `index`)."""
-    texts = list(texts)
-    if not texts:
-        return []
-    msg = check(settings, require_key=False)
-    if msg:
-        raise RuntimeError(msg)
-    payload = {"model": settings["model"], "input": texts, "encoding_format": "base64"}
+def _embed_post(settings, body, expected, *, dimensions=None):
+    """POST /embeddings with `body` ({input: ...} or {messages: ...}); same retry policy as chat."""
+    payload = {"model": settings["model"], **body, "encoding_format": "base64"}
     if dimensions:
         payload["dimensions"] = int(dimensions)
     payload.update(settings.get("extra_body") or {})
@@ -152,12 +141,12 @@ def embed(settings, texts, *, dimensions=None):
             with request(settings, payload, path="/embeddings") as r:
                 data = json.load(r)
             items = sorted(data.get("data") or [], key=lambda x: x.get("index", 0))
-            if len(items) != len(texts):
-                raise RuntimeError(f"Expected {len(texts)} embeddings, got {len(items)}")
+            if len(items) != expected:
+                raise RuntimeError(f"Expected {expected} embeddings, got {len(items)}")
             return [_decode_vec(x["embedding"]) for x in items]
         except urllib.error.HTTPError as e:
-            body = e.read()[:200]
-            last = f"HTTP {e.code}: {body!r}"
+            err_body = e.read()[:200]
+            last = f"HTTP {e.code}: {err_body!r}"
             # Some OpenAI-compatible servers reject optional encoding_format/dimensions with 400/422.
             if e.code in (400, 422) and not optional_stripped and ("encoding_format" in payload or "dimensions" in payload):
                 payload.pop("encoding_format", None)
@@ -172,3 +161,33 @@ def embed(settings, texts, *, dimensions=None):
         if attempt < max_attempts:
             time.sleep(2 ** (attempt - 1) * 3)
     raise RuntimeError(last)
+
+
+def embed(settings, texts, *, dimensions=None):
+    """POST /embeddings for text strings (batched via `input`) and multimodal parts
+    (each sent via vLLM-compatible `messages`). Returns float32 array.array vectors in input order."""
+    texts = list(texts)
+    if not texts:
+        return []
+    msg = check(settings, require_key=False)
+    if msg:
+        raise RuntimeError(msg)
+    if all(isinstance(t, str) for t in texts):
+        return _embed_post(settings, {"input": texts}, len(texts), dimensions=dimensions)
+    out = [None] * len(texts)
+    str_pos = [i for i, t in enumerate(texts) if isinstance(t, str)]
+    if str_pos:
+        vecs = _embed_post(settings, {"input": [texts[i] for i in str_pos]}, len(str_pos), dimensions=dimensions)
+        for i, v in zip(str_pos, vecs):
+            out[i] = v
+    for i, t in enumerate(texts):
+        if isinstance(t, str):
+            continue
+        content = t if isinstance(t, list) else [t]
+        out[i] = _embed_post(
+            settings,
+            {"messages": [{"role": "user", "content": content}]},
+            1,
+            dimensions=dimensions,
+        )[0]
+    return out

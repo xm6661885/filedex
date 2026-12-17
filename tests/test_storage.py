@@ -52,6 +52,29 @@ class StorageTests(Base):
         with self.assertRaises(ValueError):
             config.validate_categories([{'name': 'X', 'accept': ['WAV']}, {'name': 'O', 'default': True}])
 
+    def test_disconnected_storage_root(self):
+        from filedex import thumbs
+        fid_txt, _ = self.put('note.txt', 'hello')
+        fid_img, _ = self.put('pic.jpg', 'img')
+        fid_trash, _ = self.put('old.txt', 'bye')
+        storage.trash(self.cfg, self.c, [fid_trash])
+        self.c.execute('UPDATE files SET trashed=? WHERE id=?', (time.time() - 90 * 86400, fid_trash))
+        self.c.commit()
+        disconnected = copy.deepcopy(self.cfg)
+        disconnected['storage']['root'] = os.path.join(self.dir, 'unmounted-vol', 'Storage')
+        self.assertFalse(storage.is_available(disconnected))
+        self.assertEqual(storage.poll_inbox(disconnected, self.c)['unavailable'], True)
+        self.assertEqual(storage.purge_trash(disconnected, self.c)['unavailable'], True)
+        self.assertIsNotNone(self.c.execute('SELECT 1 FROM files WHERE id=?', (fid_txt,)).fetchone())
+        self.assertIsNotNone(self.c.execute('SELECT 1 FROM files WHERE id=?', (fid_trash,)).fetchone())
+        ext = Indexer(disconnected, log=lambda m: None).extract(self.c)
+        self.assertEqual((ext['extracted'], ext['errors']), (0, 0))
+        self.assertEqual(self.c.execute('SELECT status FROM files WHERE id=?', (fid_txt,)).fetchone()[0], 'pending')
+        th = thumbs.run(disconnected, self.c)
+        self.assertEqual((th['thumbs'], th['failed']), (0, 0))
+        self.assertIsNone(self.c.execute('SELECT thumb_ok FROM files WHERE id=?', (fid_img,)).fetchone()[0])
+        self.assertIn('free_bytes', storage.info(disconnected, self.c))
+
     def test_helpers_validation_translation(self):
         self.assertEqual(storage.root(self.cfg), self.lib)
         self.assertEqual(storage.category_for_name(self.cfg, 'A.JPG'), 'Pictures')
@@ -97,6 +120,61 @@ class StorageTests(Base):
         finally:
             os.close(fd)
 
+    def test_add_file_move_rollback_and_validation(self):
+        # Same-device move: failing place() must restore src instead of deleting tmp.
+        src = write(os.path.join(self.dir, 'out', 'keep.pdf'), b'same-dev')
+        with mock.patch.object(storage, 'place', side_effect=RuntimeError('boom')):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                storage.add_file(self.cfg, self.c, src, move=True)
+        self.assertTrue(os.path.isfile(src))
+        self.assertEqual(open(src, 'rb').read(), b'same-dev')
+        self.assertEqual([n for n in os.listdir(storage.inbox(self.cfg)) if n.startswith('.fdx-up-')], [])
+
+        # Cross-device move: src is kept intact on place() failure and unlinked only after success.
+        src2 = write(os.path.join(self.dir, 'out', 'xdev.pdf'), b'cross-dev')
+        real_stat = os.stat
+        class _DiffDev:
+            def __init__(self, st): self._st = st; self.st_dev = st.st_dev + 1
+            def __getattr__(self, k): return getattr(self._st, k)
+        def diff_dev(p, *a, **kw):
+            st = real_stat(p, *a, **kw)
+            return _DiffDev(st) if isinstance(p, (str, bytes, os.PathLike)) and os.path.abspath(p) == os.path.abspath(src2) else st
+        with mock.patch.object(storage.os, 'stat', side_effect=diff_dev), \
+             mock.patch.object(storage, 'place', side_effect=RuntimeError('xdev-boom')):
+            with self.assertRaisesRegex(RuntimeError, 'xdev-boom'):
+                storage.add_file(self.cfg, self.c, src2, move=True)
+        self.assertTrue(os.path.isfile(src2))
+        self.assertEqual(open(src2, 'rb').read(), b'cross-dev')
+        self.assertEqual([n for n in os.listdir(storage.inbox(self.cfg)) if n.startswith('.fdx-up-')], [])
+        with mock.patch.object(storage.os, 'stat', side_effect=diff_dev):
+            out = storage.add_file(self.cfg, self.c, src2, move=True)
+        self.assertFalse(os.path.exists(src2))
+        self.assertEqual(open(out['path'], 'rb').read(), b'cross-dev')
+
+        # Bad inbox config is rejected before touching filesystem or src.
+        bad_cfg = copy.deepcopy(self.cfg)
+        bad_cfg['storage']['inbox'] = '../escape'
+        with self.assertRaises(ValueError):
+            storage.add_file(bad_cfg, self.c, src, move=True)
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.lib), 'escape')))
+        self.assertTrue(os.path.isfile(src))
+
+    def test_move_rollback_preserves_original_error(self):
+        fid, p = self.put('rb.txt', 'data')
+        dst = os.path.join(self.lib, 'Documents', 'rb.txt')
+        real_rename = os.rename
+        calls = [0]
+        def flaky_rename(a, b):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError('rollback rename failed')
+            return real_rename(a, b)
+        with mock.patch.object(Indexer, 'relocate', side_effect=RuntimeError('db-fail')), \
+             mock.patch.object(storage.os, 'rename', side_effect=flaky_rename):
+            with self.assertRaisesRegex(RuntimeError, 'db-fail'):
+                storage._move(self.cfg, self.c, p, dst)
+        self.assertTrue(os.path.isfile(dst))
+
     def test_organize_rename_and_undo(self):
         fid, p = self.put('a.jpg')
         tags.add(self.c, [fid], ['x']); self.c.commit()
@@ -106,10 +184,7 @@ class StorageTests(Base):
         self.assertEqual(out['errors'], [])
         dst = os.path.join(self.lib, 'Pictures', 'a.jpg')
         self.assertEqual(out['moved'], [{'id': fid, 'path': dst}])
-        # Compatible with migration undo journals.
-        library.undo(self.cfg, out['journal'])
-        self.assertEqual(self.fid(p), fid)
-        storage.organize(self.cfg, self.c, [{'id': fid, 'category': 'Music'}])
+        self.assertEqual(self.fid(dst), fid)
         result = storage.rename(self.cfg, self.c, fid, 'a.txt')
         self.assertEqual(result['path'], os.path.join(self.lib, 'Documents', 'a.txt'))
         self.assertEqual(self.fid(result['path']), fid)
@@ -243,7 +318,15 @@ class StorageTests(Base):
         self.assertEqual(list(Indexer(cfg)._walk(os.path.join(self.lib, '.fdx-trash'))), [])
         self.assertEqual(util.search_filters({'category': ['Pictures', 'Inbox'], 'trashed': ['1']})['category'], ['Pictures', 'Inbox'])
 
-    def test_case_sensitive_trees_and_journal_trash_undo(self):
+    def test_case_sensitive_trees_trash_restore(self):
+        import shutil, tempfile
+        probe = tempfile.mkdtemp(dir=os.path.realpath(tempfile.gettempdir()))
+        try:
+            open(os.path.join(probe, 'a'), 'w').close()
+            if os.path.exists(os.path.join(probe, 'A')):
+                self.skipTest('case-insensitive filesystem (default APFS)')
+        finally:
+            shutil.rmtree(probe, ignore_errors=True)
         a, pa = self.put('App/a.txt')
         b, pb = self.put('app/b.txt')
         parent = self.fid(os.path.join(storage.inbox(self.cfg), 'App'))
@@ -252,30 +335,14 @@ class StorageTests(Base):
         self.assertTrue(os.path.exists(pb))
         self.assertEqual(self.c.execute('SELECT trashed FROM files WHERE id=?', (b,)).fetchone()[0], None)
         storage.trash(self.cfg, self.c, [parent])
-        journal = library.journals(self.cfg)[0]['path']
-        # Journal filenames are random within one second: locate the actual trash move.
-        for item in library.journals(self.cfg):
-            with open(item['path']) as f:
-                records = [json.loads(line) for line in f]
-            if records and '/.fdx-trash/' in records[-1]['dst']:
-                journal = item['path']; break
-        library.undo(self.cfg, journal)
+        self.assertEqual(storage.trash_items(self.cfg, self.c)['items'][0]['id'], parent)
+        self.assertIsNotNone(self.c.execute('SELECT trashed FROM files WHERE id=?', (a,)).fetchone()[0])
+        storage.restore(self.cfg, self.c, [parent])
         row = self.c.execute('SELECT path,trashed FROM files WHERE id=?', (parent,)).fetchone()
         self.assertEqual(row['path'], os.path.join(self.lib, 'Projects', 'App'))
         self.assertIsNone(row['trashed'])
         self.assertEqual(self.fid(os.path.join(self.lib, 'Projects', 'App', 'a.txt')), a)
         self.assertEqual(self.fid(pb), b)
-        storage.trash(self.cfg, self.c, [parent])
-        storage.restore(self.cfg, self.c, [parent])
-        for item in library.journals(self.cfg):
-            if item['undone']: continue
-            with open(item['path']) as f: records = [json.loads(line) for line in f]
-            if records and '/.fdx-trash/' in records[-1]['src']:
-                library.undo(self.cfg, item['path']); break
-        self.assertEqual(storage.trash_items(self.cfg, self.c)['items'][0]['id'], parent)
-        self.assertIsNotNone(self.c.execute('SELECT trashed FROM files WHERE id=?', (a,)).fetchone()[0])
-        storage.restore(self.cfg, self.c, [parent])
-        self.assertEqual(self.fid(os.path.join(self.lib, 'Projects', 'App', 'a.txt')), a)
 
     def test_schema_config_save_and_scoped_scan(self):
         old = write(os.path.join(self.src, 'old.txt'))
@@ -479,3 +546,18 @@ class StorageApiTests(test_api.ApiTests):
         self.assertEqual(self.call('POST', '/api/reextract', {'scope': 'bad'}, headers=headers, auth=False)[0], 400)
         self.assertEqual(self.call('POST', '/api/reextract', {'scope': 'errors'}, headers=headers, auth=False)[0], 200)
         self.assertEqual(self.call('POST', '/api/views/export', {})[0], 400)
+
+    def test_organize_all(self):
+        self.index()
+        st1, up1 = self.call('POST', '/api/upload?name=photo.jpg', b'img')
+        st2, up2 = self.call('POST', '/api/upload?name=note.txt', b'txt')
+        st3, up3 = self.call('POST', '/api/upload?name=code.py&dir=Repo', b'py')
+        self.assertEqual((st1, st2, st3), (200, 200, 200))
+        self.assertEqual(self.call('GET', '/api/inbox')[1]['total'], 3)
+        st, out = self.call('POST', '/api/inbox/organize', {'all': True})
+        self.assertEqual((st, out['errors']), (200, []))
+        self.assertEqual(len(out['moved']), 3)
+        self.assertEqual(self.call('GET', '/api/inbox')[1]['total'], 0)
+        self.assertEqual(self.fid(os.path.join(self.lib, 'Pictures/photo.jpg')), up1['id'])
+        self.assertEqual(self.fid(os.path.join(self.lib, 'Documents/note.txt')), up2['id'])
+        self.assertEqual(self.fid(os.path.join(self.lib, 'Projects/Repo/code.py')), up3['id'])

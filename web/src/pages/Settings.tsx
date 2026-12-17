@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { get, post } from '../lib/api'
 import { href, route } from '../lib/router'
 import { act, bumpFiles, loadStorage, pollStatus, status, storageInfo } from '../lib/store'
-import { dt, hs, tagList } from '../lib/util'
+import { dt, hs } from '../lib/util'
 import * as Ic from '../components/icons'
-import { Btn, IconBtn, Loading, Modal, TagInput, confirm, openModal } from '../components/ui'
-import { TagPicker } from '../components/TagPicker'
+import { Btn, IconBtn, Loading, Modal, confirm, openModal } from '../components/ui'
+import { TagEditor, useTagList } from '../components/TagEditor'
 import { CAT_ICON } from './Sidebar'
 import { LlmSection, PluginsSection } from './SettingsConfig'
 
@@ -175,7 +175,7 @@ function IndexSection() {
       </section>
       <section class="card">
         <div class="row"><h2 class="grow">Keywords</h2><span class="meta">{kw.running ? 'Generating…' : kw.paused ? 'Paused' : kw.todo ? (autoKw || kw.requested ? `${kw.todo} waiting` : `${kw.todo} without keywords`) : 'All done'}</span></div>
-        <p class="meta">Search keywords a model picks from each file's extracted content. They run as their own background job, separate from extraction and thumbnails, once a file has content.
+        <p class="meta">Search keywords a model picks from each file's extracted content. Runs sequentially after extraction and thumbnails finish (never concurrently).
           Provider, prompt and limits are under <a href={href('settings', {}, 'llm')}>Models</a>.</p>
         <div class="stats">{stat(kw.todo, 'Waiting')}{stat(kw.done, 'Generated')}{stat(kw.error, 'Failed')}{stat(kw.manual, 'Set by hand')}</div>
         {kw.running && (kw.done || 0) + (kw.todo || 0) > 0 && <Progress label="Keyword progress" done={kw.done || 0} total={(kw.done || 0) + (kw.todo || 0)} />}
@@ -190,7 +190,7 @@ function IndexSection() {
       </section>
       <section class="card">
         <div class="row"><h2 class="grow">Embeddings</h2><span class="meta">{emb.running ? 'Generating…' : emb.paused ? 'Paused' : emb.todo ? (autoEmb || emb.requested ? `${emb.todo} waiting` : `${emb.todo} without embeddings`) : 'All done'}</span></div>
-        <p class="meta">Dense vectors for semantic and hybrid search, built from each file's extracted content and keywords in its own low-memory background job.
+        <p class="meta">Dense vectors for semantic and hybrid search, built from each file's extracted content and keywords after extraction, thumbnails and keywords finish (one background job at a time).
           Provider, model and dimensions are under <a href={href('settings', {}, 'llm')}>Models</a>.{emb.model ? ` Active: ${emb.model}.` : ''}</p>
         <div class="stats">{stat(emb.todo, 'Waiting')}{stat(emb.done, 'Embedded')}{stat(emb.error, 'Failed')}</div>
         {emb.running && (emb.done || 0) + (emb.todo || 0) > 0 && <Progress label="Embedding progress" done={emb.done || 0} total={(emb.done || 0) + (emb.todo || 0)} />}
@@ -278,16 +278,15 @@ function Tokens() {
 function TokenEdit({ t, close, done }: { t?: Tok; close: () => void; done: (r: any) => void }) {
   const [name, setName] = useState(t?.name || '')
   const [write, setWrite] = useState(t ? t.write : false)
-  const [allow, setAllow] = useState((t?.allow || []).join(', '))
-  const [deny, setDeny] = useState((t?.deny || []).join(', '))
+  const allow = useTagList(t?.allow || [])
+  const deny = useTagList(t?.deny || [])
   const [dav, setDav] = useState(!!t?.dav)
   const [flat, setFlat] = useState(!!t?.dav_flat)
   const [extra, setExtra] = useState(!!t?.dav_extra)
   const [busy, setBusy] = useState(false)
-  const pick = (cur: string, set: (v: string) => void) => openModal((c) => <TagPicker onSelect={(xs) => { set([...tagList(cur), ...xs].join(', ')); c() }} onClose={c} selected={tagList(cur)} />)
   const save = async () => {
     setBusy(true)
-    const body = { name: name.trim() || 'token', write, allow: tagList(allow), deny: tagList(deny), dav, dav_flat: flat, dav_extra: extra }
+    const body = { name: name.trim() || 'token', write, allow: allow.tags, deny: deny.tags, dav, dav_flat: flat, dav_extra: extra }
     const r = await act(t ? 'Saving' : 'Creating', () => post(t ? '/api/tokens/update' : '/api/tokens/create', t ? { id: t.id, ...body } : body), t ? 'Saved' : 'Token created')
     setBusy(false)
     if (r) { done(r); close() }
@@ -300,11 +299,11 @@ function TokenEdit({ t, close, done }: { t?: Tok; close: () => void; done: (r: a
         <label class="ck"><input type="radio" name="tok-w" checked={!write} onChange={() => setWrite(false)} /><span><b>Read only</b> <span class="meta">— search, view, download</span></span></label>
         <label class="ck"><input type="radio" name="tok-w" checked={write} onChange={() => setWrite(true)} /><span><b>Read and write</b> <span class="meta">— also upload, tag, edit, rename, move to Trash</span></span></label>
       </fieldset>
-      <label class="field">Only files with these tags <span class="meta">(empty = all files)</span>
-        <div class="row"><div class="grow"><TagInput value={allow} onInput={setAllow} placeholder="SCNU" /></div><Btn onClick={() => pick(allow, setAllow)} icon={<Ic.ISearch size={14} />}>Pick</Btn></div></label>
-      <label class="field">Never files with these tags <span class="meta">(wins over the list above)</span>
-        <div class="row"><div class="grow"><TagInput value={deny} onInput={setDeny} placeholder="SCNU/Private" /></div><Btn onClick={() => pick(deny, setDeny)} icon={<Ic.ISearch size={14} />}>Pick</Btn></div></label>
-      {(tagList(allow).length > 0 || tagList(deny).length > 0) && write && <p class="meta small">Uploads with this token must carry one of its allowed tags (and none of the blocked ones), so the file stays visible to it.</p>}
+      <div class="field">Only files with these tags <span class="meta">(empty = all files)</span>
+        <TagEditor chips={allow.chips} onAdd={allow.add} onRemove={allow.remove} onReplace={allow.replace} compact placeholder="SCNU" /></div>
+      <div class="field">Never files with these tags <span class="meta">(wins over the list above)</span>
+        <TagEditor chips={deny.chips} onAdd={deny.add} onRemove={deny.remove} onReplace={deny.replace} compact placeholder="SCNU/Private" /></div>
+      {(allow.tags.length > 0 || deny.tags.length > 0) && write && <p class="meta small">Uploads with this token must carry one of its allowed tags (and none of the blocked ones), so the file stays visible to it.</p>}
       <fieldset class="fu-after"><legend>WebDAV (read only)</legend>
         <label class="ck"><input type="checkbox" checked={dav} onChange={(e) => setDav(e.currentTarget.checked)} /><span><b>Allow WebDAV</b> <span class="meta">— mount <code>{location.origin}/dav/</code>, any user name, this token as password. Tags become folders.</span></span></label>
         {dav && <>

@@ -49,6 +49,19 @@ function BulkTags({ rows, bulk, close }: { rows: FileRow[]; bulk?: { q: string; 
     if (has(adds, t)) return setAdds(adds.filter((x) => low(x) !== low(t)))
     if (cur.has(low(t)) && !has(rm, t)) setRm([...rm, cur.get(low(t))![0]])
   }
+  const onReplace = (oldTag: string, newTag: string) => {
+    if (low(oldTag) === low(newTag)) return
+    setAdds((curAdds) => {
+      const nextAdds = curAdds.filter((x) => low(x) !== low(oldTag))
+      const c = cur.get(low(newTag))
+      return (c && c[1] >= n) || has(nextAdds, newTag) ? nextAdds : [...nextAdds, newTag]
+    })
+    setRm((curRm) => {
+      let nextRm = curRm.filter((x) => low(x) !== low(newTag))
+      if (cur.has(low(oldTag)) && !has(nextRm, oldTag)) nextRm = [...nextRm, cur.get(low(oldTag))![0]]
+      return nextRm
+    })
+  }
   const apply = async () => {
     const a = adds, r = rm
     if (!a.length && !r.length) return close()
@@ -69,7 +82,7 @@ function BulkTags({ rows, bulk, close }: { rows: FileRow[]; bulk?: { q: string; 
     <Modal title={`Tags on ${n.toLocaleString()} file${n === 1 ? '' : 's'}`} onClose={close} wide
       foot={<><span class="meta small grow">{changes ? `Changes: ${changes}` : 'Nothing changed yet'}</span><Btn onClick={close}>Cancel</Btn>
         <Btn kind="p" busy={busy} disabled={!changes} onClick={apply}>Apply{changes ? ` (${changes})` : ''}</Btn></>}>
-      <TagEditor chips={chips} total={n} onAdd={onAdd} onRemove={onRemove} onSubmit={apply} autoFocus={!touchUI()} placeholder="Type a tag, or pick one below" />
+      <TagEditor chips={chips} total={n} onAdd={onAdd} onRemove={onRemove} onReplace={onReplace} onSubmit={apply} autoFocus={!touchUI()} placeholder="Type a tag, or pick one below" />
       <p class="meta small te-note">× removes a tag from all of them, <b>+</b> on a partial tag (<i>3/9</i>) adds it to the rest. Nothing is saved until Apply.
         {bulk ? ` Applies to all ${bulk.total.toLocaleString()} files in the current result.` : ''} Tags set by rules stay until the rule changes.</p>
     </Modal>
@@ -92,9 +105,14 @@ export function CatSelect({ r, value, onChange }: { r: FileRow; value: string; o
 }
 export { defCat }
 
+const filedMsg = (r: any) => `Filed ${r.moved.length}` + (r.errors.length ? `, ${r.errors.length} failed: ${r.errors[0].error}` : '')
 export async function organize(items: { id: number; category: string }[], tags: string[] = []) {
-  const r = await act('Organizing', () => post('/api/inbox/organize', { items, tags }),
-    (r: any) => `Filed ${r.moved.length}` + (r.errors.length ? `, ${r.errors.length} failed: ${r.errors[0].error}` : ''))
+  const r = await act('Organizing', () => post('/api/inbox/organize', { items, tags }), filedMsg)
+  if (r) { bumpFiles(); bumpTags() }
+  return r
+}
+export async function organizeAll() {
+  const r = await act('Filing all', () => post('/api/inbox/organize', { all: true }), filedMsg)
   if (r) { bumpFiles(); bumpTags() }
   return r
 }
@@ -127,7 +145,7 @@ function Organize({ rows, close }: { rows: FileRow[]; close: () => void }) {
       </div>
       {rows.length > 300 && <p class="meta">Only the first 300 are listed; the rest use their suggestion.</p>}
       <div class="field">Also add these tags to all {rows.length} (optional)
-        <TagEditor chips={T.chips} onAdd={T.add} onRemove={T.remove} compact /></div>
+        <TagEditor chips={T.chips} onAdd={T.add} onRemove={T.remove} onReplace={T.replace} compact /></div>
     </Modal>
   )
 }
@@ -158,7 +176,7 @@ function FolderUpload({ folders, done }: { folders: FolderInfo[]; done: (v: Fold
         {n > 20 && <li class="meta">+{n - 20} more folders</li>}</ul>
       {hidden > 0 && <p class="meta small">Hidden files and folders (names starting with .) are not uploaded.</p>}
       <div class="field">Tags for the folder{n === 1 ? '' : 's'} <span class="meta">(optional; every file inside counts as tagged)</span>
-        <TagEditor chips={T.chips} onAdd={T.add} onRemove={T.remove} compact autoFocus={!touchUI()} /></div>
+        <TagEditor chips={T.chips} onAdd={T.add} onRemove={T.remove} onReplace={T.replace} compact autoFocus={!touchUI()} /></div>
       <fieldset class="fu-after"><legend>After upload</legend>
         <label class="ck"><input type="radio" name="fu-after" checked={after === ''} onChange={() => setAfter('')} />
           <span><b>Keep in the Inbox</b> <span class="meta">— look through it there, then use File on the folder's row</span></span></label>

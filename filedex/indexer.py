@@ -11,7 +11,7 @@ Phase 2 (extract): pending rows are fed to a bounded thread pool; a single
   run just leaves rows 'pending' for next time.
 Phase 3 (rules): tag rules are recomputed (filedex/tags.py); optional views export.
 """
-import fnmatch, os, sys, threading, time
+import fnmatch, json, os, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
 
 from . import db, plugins, tags
@@ -113,6 +113,8 @@ class Indexer:
         follow = self.cfg.get("follow_symlinks", False)
         stack = [root]
         storage_root = os.path.realpath(os.path.expanduser(self.cfg["storage"]["root"]))
+        if not os.path.isdir(storage_root):
+            return
         actual = os.path.realpath(root)
         if actual != storage_root and not actual.startswith(storage_root + "/"):
             return
@@ -378,6 +380,8 @@ class Indexer:
         done = errors = 0
         t0 = time.time()
         storage_root = os.path.realpath(os.path.expanduser(self.cfg["storage"]["root"]))
+        if not os.path.isdir(storage_root):
+            return {"extracted": 0, "errors": 0, "skipped_plugins": bad}
         last_id = 9223372036854775807 if order == "new" else 0
         results = []
         last_commit = [time.time()]
@@ -575,7 +579,7 @@ class Indexer:
                 summary.update(self.after_index(con))
             summary["seconds"] = round(time.time() - float(db.get_meta(con, "last_scan_start", time.time())), 1)
             db.set_meta(con, "last_scan_end", time.time())
-            db.set_meta(con, "last_scan_summary", __import__("json").dumps(summary, ensure_ascii=False))
+            db.set_meta(con, "last_scan_summary", json.dumps(summary, ensure_ascii=False))
             con.commit()
             try:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")

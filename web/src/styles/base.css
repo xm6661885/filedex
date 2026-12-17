@@ -139,8 +139,7 @@ input[type=color] { width: 36px; height: 30px; border: 1px solid var(--line-stro
 .empty-ic { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-ink); margin-bottom: 6px; }
 .boot { height: 100vh; display: grid; place-items: center; }
 
-.tag-ic, .tdot { flex: none; }
-.tdot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
+.tdot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
 .badge { background: var(--accent); color: #fff; border-radius: 999px; padding: 0 7px; font-size: 11.5px; font-weight: 600; line-height: 18px; }
 @media (prefers-color-scheme: dark) { .badge { color: #2a1219; } }
 .st { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--bg-2); color: var(--text-2); font-weight: 500; }
@@ -150,6 +149,6 @@ input[type=color] { width: 36px; height: 30px; border: 1px solid var(--line-stro
 
 /* app-like: UI chrome isn't selectable; content (inputs, text bodies, code, paths) still is */
 body { -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
-input, textarea, select, [contenteditable], pre, code, .pv-text, .pv-body-text, .ed-text, .snip, .console, .token-new, .tok-secret, .dlg-text, .agent-answer, .agent-user, .agent-reason, .agent-draft, .brk, .props dd, .pv-info dd, .selectable {
+input, textarea, select, [contenteditable], pre, code, .pv-text, .pv-body-text, .ed-text, .snip, .console, .tok-secret, .dlg-text, .agent-answer, .agent-user, .agent-reason, .agent-draft, .brk, .props dd, .pv-info dd {
   -webkit-user-select: text; user-select: text; }
 @media (max-width: 860px) { input, textarea, select { font-size: 16px; } }  /* iOS zooms in on focus below 16px */

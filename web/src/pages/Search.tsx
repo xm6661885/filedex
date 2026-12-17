@@ -1,7 +1,7 @@
 // Home: a clean search page. With a query it shows results with refine-by tag and type facets.
 
-import { useEffect, useState } from 'preact/hooks'
-import { get } from '../lib/api'
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { get, streamSearch } from '../lib/api'
 import { filterObj, filterQuery, pageSize, SEARCH_MODES, SORTS, defaultMode } from '../lib/query'
 import { href, route, setParams } from '../lib/router'
 import { filesVer, refreshVer, status, storageInfo, tagsVer } from '../lib/store'
@@ -47,7 +47,7 @@ export function SearchPage() {
           <IconBtn label={grid ? 'List view' : 'Grid view'} onClick={() => setGrid(!grid)}>{grid ? <Ic.IList /> : <Ic.IGrid />}</IconBtn>
         </>}
       </div>
-      {!landing && <SearchResults q={q} grid={grid} />}
+      {!landing && <SearchResults q={q} mode={mode} grid={grid} />}
     </div>
   )
 }
@@ -66,13 +66,14 @@ function LandingExtra({ mode }: { mode: string }) {
       <div class="landing-stats meta">
         {st && <span>{st.files.toLocaleString()} files indexed</span>}
         {!!s?.inbox.files && <a href={href('files', { cat: 'Inbox' })}><Ic.IInbox size={14} /> {s.inbox.files} in Inbox</a>}
+        <a href={href('dashboard')}><Ic.IDashboard size={14} /> Dashboard</a>
         <a href={href('files')}><Ic.IFiles size={14} /> Browse library</a>
       </div>
     </>
   )
 }
 
-function SearchResults({ q, grid }: { q: string; grid: boolean }) {
+function SearchResults({ q, mode, grid }: { q: string; mode: string; grid: boolean }) {
   const p = route.value.params
   const sort = p.get('sort') || 'rank'
   const page = Math.max(1, +(p.get('page') || 1))
@@ -81,25 +82,37 @@ function SearchResults({ q, grid }: { q: string; grid: boolean }) {
   const [total, setTotal] = useState(0)
   const [err, setErr] = useState('')
   const [ms, setMs] = useState(0)
+  const [stage, setStage] = useState('Searching')
   const flt = filterQuery(p)
-  const key = JSON.stringify([q, sort, page, flt])
+  const key = JSON.stringify([q, mode, sort, page, flt])
+  const prevKey = useRef('')
   useEffect(() => {
     const ac = new AbortController(), t0 = performance.now()
-    get('/api/search', { ...flt, q, sort: sort === 'rank' && !q ? 'mtime' : sort, limit: ps, offset: (page - 1) * ps, count: 100000 }, { signal: ac.signal })
+    const fresh = prevKey.current !== key
+    prevKey.current = key
+    const useStream = (mode === 'hybrid' || mode === 'semantic') && !!q.trim()
+    if (fresh) {
+      setRows(null)
+      setErr('')
+      setStage(mode === 'semantic' ? 'Encoding query with model' : mode === 'hybrid' ? 'Searching text index' : 'Searching')
+    }
+    const params = { ...flt, mode, q, sort: sort === 'rank' && !q ? 'mtime' : sort, limit: ps, offset: (page - 1) * ps, count: 100000 }
+    const req = useStream
+      ? streamSearch<{ rows: FileRow[]; total?: number }>(params, (_, label) => setStage(label), ac.signal)
+      : get<{ rows: FileRow[]; total?: number }>('/api/search', params, { signal: ac.signal, quiet: true })
+    req
       .then((r) => { setRows(r.rows); setTotal(r.total ?? r.rows.length); setErr(''); setMs(performance.now() - t0) })
       .catch((e) => { if (e.name !== 'AbortError') setErr(e.message) })
     return () => ac.abort()
   }, [key, filesVer.value, tagsVer.value, refreshVer.value])
   return (
     <>
-      {rows &&<p class="meta small">About {total.toLocaleString()} result{total === 1 ? '' : 's'} ({(ms / 1000).toFixed(2)}s)</p>}
+      {rows && <p class="meta small">About {total.toLocaleString()} result{total === 1 ? '' : 's'} ({(ms / 1000).toFixed(2)}s)</p>}
       <TagFacets q={q} filters={flt} types />
-      {err ? <p class="err pad">{err}</p> : !rows ? <Loading label="Searching" /> :
-        <div class={cls(!grid && 'search-list')}>
-          <Results rows={rows} total={total} page={page} pages={Math.max(1, Math.ceil(total / ps))} mode="search" grid={grid} highlight showCat
-            bulk={{ q, filters: filterObj(p) }}
-            empty={<Empty icon={<Ic.ISearch size={32} />} title={`No results for “${q}”`}>Try fewer or shorter words. Terms match anywhere in names, paths and extracted contents.</Empty>} />
-        </div>}
+      {err ? <p class="err pad">{err}</p> : !rows ? <Loading label={stage} /> :
+        <Results rows={rows} total={total} page={page} pages={Math.max(1, Math.ceil(total / ps))} mode="search" grid={grid} highlight query={q} showCat
+          bulk={{ q, filters: filterObj(p) }}
+          empty={<Empty icon={<Ic.ISearch size={32} />} title={`No results for “${q}”`}>Try fewer or shorter words. Terms match anywhere in names, paths and extracted contents.</Empty>} />}
     </>
   )
 }

@@ -4,33 +4,49 @@ import json, os, subprocess, sys, time
 from .. import config, db, keywords, llm, plugins
 from ..indexer import requeue
 from ..util import acquire_lock
-from .server import HttpError, S, ro, route
+from .server import HttpError, S, ro, route, rw
 
 
 @route("GET", "/api/status")
 def status(req):
     con = ro()
     try:
-        st = db.stats(con)
-        from .. import storage
-        st["pending"] = con.execute("SELECT count(*) FROM files WHERE status='pending' AND trashed IS NULL AND is_dir=0").fetchone()[0]
-        st["inbox"] = con.execute("SELECT count(*) FROM files WHERE is_dir=0 AND trashed IS NULL AND (path>=? AND path<?)", (storage.inbox(S.cfg) + "/", storage.inbox(S.cfg) + "0")).fetchone()[0]
-        st["trash"] = con.execute("SELECT count(*) FROM files WHERE trashed IS NOT NULL AND is_dir=0").fetchone()[0]
+        from .. import embeddings as _emb, storage, thumbs
+        inb_lo, inb_hi = storage.inbox(S.cfg) + "/", storage.inbox(S.cfg) + "0"
+        # Single scan over files for all core counts (avoids 12+ full table scans per poll).
+        row = con.execute(
+            f"SELECT "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=1), 0), "
+            f"coalesce(sum(CASE WHEN trashed IS NULL AND is_dir=0 THEN size ELSE 0 END), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND status='pending'), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND path>=? AND path<?), 0), "
+            f"coalesce(sum(trashed IS NOT NULL AND is_dir=0), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL})), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL}) AND thumb_mtime IS NOT NULL AND thumb_ok=1), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL}) AND thumb_mtime IS NOT NULL AND thumb_ok=0), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL}) AND (thumb_mtime IS NULL OR thumb_mtime<>mtime)), 0) "
+            f"FROM files", (inb_lo, inb_hi)).fetchone()
+        st = {
+            "files": row[0], "dirs": row[1], "total_size": row[2],
+            "pending": row[3], "inbox": row[4], "trash": row[5],
+            "by_status": {k: v for k, v in con.execute(
+                "SELECT status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY status")},
+            "by_plugin": {(k or "-"): v for k, v in con.execute(
+                "SELECT plugin, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY plugin ORDER BY 2 DESC")},
+            "thumbs": {"total": row[6], "done": row[7], "failed": row[8], "pending": row[9]},
+            "thumbs_pending": row[9],
+        }
+        st["manual"] = st["by_status"].get("manual", 0)
+        for k in ("last_scan_start", "last_scan_end", "last_scan_summary", "scan_state"):
+            st[k] = db.get_meta(con, k)
         st["tags"] = con.execute("SELECT count(*) FROM tags").fetchone()[0]
-        st["tagged_files"] = con.execute("SELECT count(DISTINCT file_id) FROM file_tags JOIN files ON files.id=file_id WHERE files.trashed IS NULL").fetchone()[0]
-        from .. import thumbs
-        st["thumbs"] = thumbs.counts(con)
-        st["thumbs_pending"] = st["thumbs"]["pending"]
+        st["tagged_files"] = con.execute(
+            "SELECT count(DISTINCT file_id) FROM file_tags JOIN files ON files.id=file_id WHERE files.trashed IS NULL").fetchone()[0]
         st["keywords"] = {**keywords.counts(con), "enabled": bool((S.cfg.get("keywords") or {}).get("enabled"))}
-        # Lazy counts query: avoid importing embeddings/sqlite_vec during normal status polls.
-        from .. import embeddings as _emb
-        emb_todo = _emb.todo(con, S.cfg)
-        emb_st = {"todo": emb_todo, "model": db.get_meta(con, "emb_model") or "",
-                  "enabled": bool((S.cfg.get("embeddings") or {}).get("enabled")),
-                  "image_input": bool((S.cfg.get("embeddings") or {}).get("image_input"))}
-        emb_st.update({k or "none": v for k, v in con.execute(
-            "SELECT emb_status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 AND emb_status IS NOT NULL GROUP BY 1")})
-        st["embeddings"] = emb_st
+        st["embeddings"] = {**_emb.counts(con, S.cfg),
+                            "enabled": bool((S.cfg.get("embeddings") or {}).get("enabled")),
+                            "image_input": bool((S.cfg.get("embeddings") or {}).get("image_input"))}
         st["rules"] = con.execute("SELECT count(*) FROM rules WHERE enabled=1").fetchone()[0]
         st["pending_suggestions"] = con.execute(
             "SELECT count(DISTINCT file_id) FROM tag_suggestions JOIN files ON files.id=file_id WHERE files.trashed IS NULL AND state='pending'").fetchone()[0]
@@ -50,6 +66,8 @@ def status(req):
     st["embeddings"]["running"] = S.embeddings_running
     st["thumbs_paused"] = S.thumbs_paused
     st["default_mode"] = (S.cfg.get("search") or {}).get("default_mode") or "text"
+    from .. import storage
+    st["storage_available"] = storage.is_available(S.cfg)
     return st
 
 
@@ -95,8 +113,9 @@ def extract(req):
     S.extract_paused = False
     S.extract_requested = True
     S.retry = bool(req.b("retry_errors", False))
+    S.phase_backoff.pop("extract", None)
     S.wake.set()
-    S.yield_thumbs()  # thumbnails are filler; extraction takes the slot right away
+    S.yield_bg(("thumbs", "keywords", "embeddings"))  # extraction has priority over lower phases
     return {"ok": True}
 
 
@@ -121,13 +140,15 @@ def reextract(req):
 def thumbs_run(req):
     """Generate pending thumbnails now (background, same as the scheduler pass). {force?}"""
     if req.b("force"):
-        con = S.rw_con()
+        con = rw()
         try:
             from .. import thumbs
             con.execute(f"UPDATE files SET thumb_mtime=NULL WHERE ext IN ({thumbs.EXT_SQL})"); con.commit()
         finally:
             con.close()
     S.thumbs_paused = False
+    S.thumbs_requested = True
+    S.phase_backoff.pop("thumbs", None)
     S.wake.set()
     return {"ok": True}
 
@@ -142,6 +163,90 @@ def stop(req):
     return {"ok": True}
 
 
+@route("GET", "/api/extensions")
+def extensions(req):
+    """All file extensions currently present in the index: [{ext, count, size}]."""
+    con = ro()
+    try:
+        return [dict(r) for r in con.execute(
+            "SELECT ext, count(*) AS count, coalesce(sum(size),0) AS size "
+            "FROM files WHERE trashed IS NULL AND is_dir=0 AND ext!='' GROUP BY ext ORDER BY count DESC, ext")]
+    finally:
+        con.close()
+
+
+@route("GET", "/api/dashboard")
+def dashboard(req):
+    """Overview stats for the Dashboard page: storage, file types, tags, pipeline, recent files."""
+    from .. import embeddings as _emb, storage, tags as _tags, thumbs
+    con = ro()
+    try:
+        st_info = storage.info(S.cfg, con)
+        row = con.execute(
+            f"SELECT "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=1), 0), "
+            f"coalesce(sum(CASE WHEN trashed IS NULL AND is_dir=0 THEN size ELSE 0 END), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL})), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL}) AND thumb_mtime IS NOT NULL AND thumb_ok=1), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL}) AND thumb_mtime IS NOT NULL AND thumb_ok=0), 0), "
+            f"coalesce(sum(trashed IS NULL AND is_dir=0 AND ext IN ({thumbs.EXT_SQL}) AND (thumb_mtime IS NULL OR thumb_mtime<>mtime)), 0) "
+            f"FROM files").fetchone()
+        total_files, total_dirs, total_size = row[0], row[1], row[2]
+        by_status = {k: v for k, v in con.execute(
+            "SELECT status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY status")}
+        exts = [dict(r) for r in con.execute(
+            "SELECT ext, count(*) AS count, coalesce(sum(size),0) AS size "
+            "FROM files WHERE trashed IS NULL AND is_dir=0 AND ext!='' GROUP BY ext ORDER BY count DESC, ext")]
+        # Tag summary: top-level dimensions + recent tags + tagged/untagged counts
+        root_tree = _tags.tree(con)
+        all_tags = _tags.listing(con, limit=5000)
+        tag_colors = {r[0]: r[1] for r in con.execute("SELECT name, color FROM tags WHERE color IS NOT NULL")}
+        recent_tags = sorted([t for t in all_tags if t["count"] > 0], key=lambda x: -x["last_used"])[:12]
+        for t in recent_tags:
+            t["color"] = tag_colors.get(t["name"])
+        top_tags = [
+            {"name": c["name"], "label": c["label"], "count": c["count"], "size": c["size"], "color": c["color"]}
+            for c in sorted(root_tree["children"], key=lambda x: -x["count"]) if c["count"] > 0
+        ][:16]
+        recent_rows = [dict(r) for r in con.execute(
+            f"SELECT {db._SEARCH_SEL} FROM files f WHERE f.trashed IS NULL AND f.is_dir=0 "
+            "ORDER BY f.mtime DESC LIMIT 8")]
+        db._attach_meta(con, recent_rows, with_tags=True, with_keywords=False)
+        for r in recent_rows:
+            r["category"] = storage.category_of_path(S.cfg, r["path"])
+        monthly = [dict(r) for r in con.execute(
+            "SELECT strftime('%Y-%m', mtime, 'unixepoch', 'localtime') AS month, count(*) AS count, coalesce(sum(size),0) AS size "
+            "FROM files WHERE trashed IS NULL AND is_dir=0 AND mtime>0 GROUP BY 1 ORDER BY 1 DESC LIMIT 12")]
+        monthly.reverse()
+        return {
+            "files": total_files,
+            "dirs": total_dirs,
+            "total_size": total_size,
+            "db_bytes": os.path.getsize(S.cfg["db_path"]),
+            "storage": st_info,
+            "extensions": exts[:24],
+            "ext_total": len(exts),
+            "tags": {
+                "total": len(all_tags),
+                "tagged": total_files - (root_tree.get("untagged") or 0),
+                "untagged": root_tree.get("untagged") or 0,
+                "dimensions": top_tags,
+                "recent": recent_tags,
+            },
+            "index": {
+                "by_status": by_status,
+                "thumbs": {"total": row[3], "done": row[4], "failed": row[5], "pending": row[6]},
+                "keywords": {**keywords.counts(con), "enabled": bool((S.cfg.get("keywords") or {}).get("enabled"))},
+                "embeddings": {**_emb.counts(con, S.cfg), "enabled": bool((S.cfg.get("embeddings") or {}).get("enabled"))},
+            },
+            "recent_files": recent_rows,
+            "monthly": monthly,
+        }
+    finally:
+        con.close()
+
+
 @route("GET", "/api/config", auth="session")
 def get_config(req):
     return config.redact(config.load())
@@ -149,10 +254,28 @@ def get_config(req):
 
 @route("POST", "/api/config", auth="session")
 def set_config(req):
+    old_map = {e: p.name for e, p in plugins.discover(S.cfg)[1].items()}
     new = config.unredact(req.body())
-    config._merge(config.DEFAULT, new)  # shape check
     config.save(new)
-    S.reload()
+    cfg = S.reload()
+    new_map = {e: p.name for e, p in plugins.discover(cfg)[1].items()}
+    if new_map != old_map:
+        # Sync files.plugin & queue re-extraction for extensions whose routing changed
+        changed_exts = {e for e in set(old_map) | set(new_map) if old_map.get(e) != new_map.get(e)}
+        con = rw()
+        try:
+            for e in changed_exts:
+                pname = new_map.get(e)
+                stt = "pending" if pname else "skip"
+                con.execute(
+                    "UPDATE files SET plugin=?, status=?, error=NULL "
+                    "WHERE trashed IS NULL AND is_dir=0 AND ext=? AND status!='manual'",
+                    (pname, stt, e))
+            con.commit()
+        finally:
+            con.close()
+        S.phase_backoff.pop("extract", None)
+        S.wake.set()
     return {"ok": True}
 
 

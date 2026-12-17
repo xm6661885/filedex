@@ -3,8 +3,8 @@
 
 import { signal } from '@preact/signals'
 
-export type View = 'search' | 'files' | 'tags' | 'settings' | 'agent'
-const VIEWS: View[] = ['search', 'files', 'tags', 'settings', 'agent']
+export type View = 'search' | 'dashboard' | 'files' | 'tags' | 'settings' | 'agent'
+const VIEWS: View[] = ['search', 'dashboard', 'files', 'tags', 'settings', 'agent']
 
 export interface Route { view: View; sub: string; params: URLSearchParams }
 

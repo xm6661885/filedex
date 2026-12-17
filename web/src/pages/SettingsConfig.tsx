@@ -124,8 +124,9 @@ function KeywordsCard({ k, set }: { k: any; set: (patch: any) => void }) {
         with it off, nothing runs unless you press Generate now there or on a file's edit page.</p>
       <div class="grid-form">
         {num('max_keywords', 'Keywords per file', 1, 50, 12)}{num('body_chars', 'Content sent (chars)', 200, 50000, 4000)}
-        {num('max_output_tokens', 'Max output tokens', 50, 16000, 300)}{num('concurrency', 'Parallel requests', 1, 8, 2)}{num('batch', 'Files per batch', 1, 500, 20)}
+        {num('max_output_tokens', 'Max output tokens', 50, 16000, 300)}{num('batch', 'Files per batch', 1, 500, 20)}
       </div>
+      <p class="meta small">Concurrency is shared with extraction and embeddings under <a href={href('settings', {}, 'plugins')}>Plugins → Other</a>.</p>
       <label class="field">Prompt <span class="meta">(placeholders: {'{content} {name} {path} {max}'}; the reply should be a JSON array of strings)</span>
         <textarea rows={5} value={k.prompt || ''} onInput={(e) => set({ prompt: e.currentTarget.value })} /></label>
     </section>
@@ -185,14 +186,28 @@ function QueryCard({ k, set }: { k: any; set: (patch: any) => void }) {
 export function PluginsSection() {
   const { cfg, setCfg, plugins, save } = useConfig()
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [indexedExts, setIndexedExts] = useState<{ ext: string; count: number; size: number }[]>([])
   const [newExt, setNewExt] = useState('')
   const [raw, setRaw] = useState<string | null>(null)
+  const loadExts = async () => {
+    setRefreshing(true)
+    try {
+      const xs = await get<{ ext: string; count: number; size: number }[]>('/api/extensions', undefined, { quiet: true })
+      setIndexedExts(xs)
+      return xs
+    } catch { return [] }
+    finally { setRefreshing(false) }
+  }
+  useEffect(() => { loadExts() }, [])
   if (!cfg) return <Loading />
   const pc = (n: string) => cfg.plugins?.[n] || {}
   const setPc = (n: string, patch: any) => setCfg({ ...cfg, plugins: { ...cfg.plugins, [n]: { ...pc(n), ...patch } } })
   const em = cfg.ext_map || {}
   const autoFor = (e: string) => { let b: any = null; plugins.forEach((p) => { if (p.enabled && p.extensions.includes(e) && (!b || p.priority >= b.priority)) b = p }); return b?.name || '__off' }
-  const exts = [...new Set([...plugins.flatMap((p) => p.extensions), ...Object.keys(em)])].sort()
+  const extCounts = new Map(indexedExts.map((x) => [x.ext, x.count]))
+  const exts = [...new Set([...indexedExts.map((x) => x.ext), ...plugins.flatMap((p) => p.extensions), ...Object.keys(em)])]
+    .sort((a, b) => (extCounts.get(b) || 0) - (extCounts.get(a) || 0) || a.localeCompare(b))
   const doSave = async () => {
     setBusy(true)
     let c = cfg
@@ -221,20 +236,32 @@ export function PluginsSection() {
           </section>
         )
       })}
-      <section class="card"><h2>Extension → plugin</h2><p class="meta">"Don't extract" indexes only the name and metadata.</p>
+      <section class="card">
+        <div class="row">
+          <h2 class="grow">Extension → plugin</h2>
+          <Btn icon={<Ic.IRefresh size={14} />} busy={refreshing} onClick={() => act('Refreshing file types', loadExts, (xs) => `Found ${xs.length} indexed file types`)}>Refresh file types</Btn>
+        </div>
+        <p class="meta">Includes all file extensions currently in the index ({indexedExts.length} types) plus plugin defaults. "Don't extract" indexes only the name and metadata.</p>
         <div class="extmap">{exts.map((e) => {
           const v = e in em ? (em[e] === '' ? '__off' : em[e]) : autoFor(e)
-          return <label class="er" key={e}><span>{e}</span><select value={v} onChange={(x) => {
-            const val = x.currentTarget.value, n = { ...em }
-            if (val === autoFor(e)) delete n[e]; else n[e] = val === '__off' ? '' : val
-            setCfg({ ...cfg, ext_map: n })
-          }}>{plugins.map((p) => <option key={p.name}>{p.name}</option>)}<option value="__off">Don't extract</option></select></label>
+          const ct = extCounts.get(e)
+          return <label class="er" key={e}>
+            <span class="er-ext">{e}{ct ? <small class="meta"> {ct.toLocaleString()}</small> : null}</span>
+            <select value={v} onChange={(x) => {
+              const val = x.currentTarget.value, n = { ...em }
+              if (val === autoFor(e)) delete n[e]; else n[e] = val === '__off' ? '' : val
+              setCfg({ ...cfg, ext_map: n })
+            }}>{plugins.map((p) => <option key={p.name}>{p.name}</option>)}<option value="__off">Don't extract</option></select>
+          </label>
         })}</div>
         <form class="row" onSubmit={(e) => { e.preventDefault(); let x = newExt.trim().toLowerCase(); if (!x) return; if (x[0] !== '.') x = '.' + x; if (!(x in em)) setCfg({ ...cfg, ext_map: { ...em, [x]: '' } }); setNewExt('') }}>
           <input placeholder="New extension, e.g. .epub" value={newExt} onInput={(e) => setNewExt(e.currentTarget.value)} /><Btn type="submit">Add</Btn></form>
       </section>
       <section class="card"><h2>Other</h2>
-        <div class="grid-form"><label class="field">Extraction concurrency<input type="number" min={1} max={8} value={cfg.concurrency} onInput={(e) => setCfg({ ...cfg, concurrency: Math.max(1, +e.currentTarget.value || 1) })} /></label></div>
+        <div class="grid-form">
+          <label class="field">Worker concurrency <span class="meta">(extraction, keywords, embeddings)</span>
+            <input type="number" min={1} max={8} value={cfg.concurrency} onInput={(e) => setCfg({ ...cfg, concurrency: Math.max(1, +e.currentTarget.value || 1) })} /></label>
+        </div>
         <label class="field">Exclude <span class="meta">(one glob per line; applies inside whole-folder categories, e.g. node_modules)</span>
           <textarea rows={5} value={(cfg.exclude || []).join('\n')} onInput={(e) => setCfg({ ...cfg, exclude: e.currentTarget.value.split('\n').map((x) => x.trim()).filter(Boolean) })} /></label>
         <details onToggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open && raw === null) setRaw(JSON.stringify(cfg, null, 2)) }}>

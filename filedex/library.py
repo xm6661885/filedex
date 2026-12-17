@@ -2,8 +2,7 @@
 of file is this" (Pictures, Videos, Documents...); everything else is tags.
 
   plan(cfg, specs)  -> ops     pure: what would be copied/moved where, with which tags
-  apply(cfg, ops)   -> stats   does it, records a journal (undo) and keeps the index in sync
-  undo(cfg, journal)           reverses an apply as far as it is safe
+  apply(cfg, ops)   -> stats   does it and keeps the index in sync
 
 Sources ("specs") describe where files come from and which tags the old location implied:
 
@@ -337,10 +336,6 @@ def summary(p):
 DUP_DIR = ".fdx-duplicates"  # inside the Inbox: move-mode duplicates are parked, never deleted
 
 
-def journal_dir(cfg):
-    return os.path.join(os.path.dirname(cfg["db_path"]), "library-journal")
-
-
 def ensure_dirs(cfg):
     for c in categories(cfg):
         os.makedirs(os.path.join(root(cfg), c["name"]), exist_ok=True)
@@ -438,7 +433,7 @@ def _apply_one(ix, con, o, dup_dir):
 
 
 def apply(cfg, ops, log=None, stop=None):
-    """Execute ops (caller holds the indexer lock). Journal: one JSON line per done op."""
+    """Execute ops (caller holds the indexer lock)."""
     log = log or (lambda m: None)
     ensure_dirs(cfg)
     _clean_tmp(cfg)
@@ -447,41 +442,35 @@ def apply(cfg, ops, log=None, stop=None):
     reserve = int(cfg["storage"].get("reserve_mb", 2048)) * 1024 * 1024
     if need and need > free - reserve:
         raise RuntimeError(f"Not enough space: need {util.human(need)}, free {util.human(free)} (reserve {util.human(reserve)})")
-    os.makedirs(journal_dir(cfg), exist_ok=True)
-    jpath = os.path.join(journal_dir(cfg), time.strftime("%Y%m%d-%H%M%S") + ".jsonl")
     ix = Indexer(cfg, log=log)
     dup_dir = os.path.join(inbox(cfg), DUP_DIR)
     con = db.connect(cfg["db_path"])
-    stats = {"done": 0, "errors": 0, "bytes": 0, "dedupe": 0, "journal": jpath, "error_list": []}
+    stats = {"done": 0, "errors": 0, "bytes": 0, "dedupe": 0, "error_list": []}
     t0 = last = time.time()
     try:
-        with open(jpath, "a", encoding="utf-8") as j:
-            for i, o in enumerate(ops):
-                if stop is not None and stop.is_set():
-                    stats["stopped"] = True; break
-                try:
-                    rec = _apply_one(ix, con, o, dup_dir)
-                    con.commit()
-                    j.write(json.dumps(rec, ensure_ascii=False) + "\n"); j.flush()
-                    stats["done"] += 1; stats["dedupe"] += o["op"] == "dedupe"
-                    stats["bytes"] += o["size"] if o["op"] != "dedupe" else 0
-                    log(f"[{o['op']}] {o['src']} -> {o['dst']}" + (f"  #{' #'.join(o['tags'])}" if o["tags"] else ""))
-                except Exception as e:
-                    con.rollback()
-                    stats["errors"] += 1
-                    if len(stats["error_list"]) < 100:
-                        stats["error_list"].append(f"{o['src']}: {type(e).__name__}: {e}")
-                    log(f"[error] {o['src']}: {type(e).__name__}: {e}")
-                if time.time() - last > 30:
-                    last = time.time()
-                    rate = stats["bytes"] / max(last - t0, 1e-6)
-                    log(f"library: {i + 1}/{len(ops)} ops, {util.human(stats['bytes'])} ({util.human(rate)}/s)")
+        for i, o in enumerate(ops):
+            if stop is not None and stop.is_set():
+                stats["stopped"] = True; break
+            try:
+                _apply_one(ix, con, o, dup_dir)
+                con.commit()
+                stats["done"] += 1; stats["dedupe"] += o["op"] == "dedupe"
+                stats["bytes"] += o["size"] if o["op"] != "dedupe" else 0
+                log(f"[{o['op']}] {o['src']} -> {o['dst']}" + (f"  #{' #'.join(o['tags'])}" if o["tags"] else ""))
+            except Exception as e:
+                con.rollback()
+                stats["errors"] += 1
+                if len(stats["error_list"]) < 100:
+                    stats["error_list"].append(f"{o['src']}: {type(e).__name__}: {e}")
+                log(f"[error] {o['src']}: {type(e).__name__}: {e}")
+            if time.time() - last > 30:
+                last = time.time()
+                rate = stats["bytes"] / max(last - t0, 1e-6)
+                log(f"library: {i + 1}/{len(ops)} ops, {util.human(stats['bytes'])} ({util.human(rate)}/s)")
         tags.run_rules(con)
         _remove_empty_dirs(inbox(cfg))
     finally:
         con.close()
-    if not stats["done"]:
-        os.remove(jpath); stats["journal"] = None
     stats["seconds"] = round(time.time() - t0, 1)
     return stats
 
@@ -496,95 +485,3 @@ def _remove_empty_dirs(top):
             except OSError:
                 pass
 
-
-def journals(cfg):
-    d = journal_dir(cfg)
-    out = []
-    for n in sorted(os.listdir(d) if os.path.isdir(d) else [], reverse=True):
-        p = os.path.join(d, n)
-        with open(p, encoding="utf-8") as f:
-            k = sum(1 for _ in f)
-        out.append({"name": n, "path": p, "ops": k, "undone": n.endswith(".undone"), "mtime": os.path.getmtime(p)})
-    return out
-
-
-def _reverse_records(path):
-    """Read JSONL backwards without retaining a whole migration journal in RAM."""
-    with open(path, 'rb') as f:
-        pos = f.seek(0, os.SEEK_END)
-        tail = b''
-        while pos:
-            n = min(pos, 65536); pos -= n
-            f.seek(pos)
-            parts = (f.read(n) + tail).split(b'\n')
-            tail = parts[0]
-            for line in reversed(parts[1:]):
-                if line.strip(): yield json.loads(line)
-        if tail.strip(): yield json.loads(tail)
-
-
-def undo(cfg, journal, log=None):
-    """Reverse an apply (newest op first). Copies are removed only if unchanged since the
-    import; moves are moved back if the original location is free. Caller holds the lock."""
-    log = log or (lambda m: None)
-    path = journal if os.path.isabs(journal) else os.path.join(journal_dir(cfg), journal)
-    ix = Indexer(cfg, log=log)
-    con = db.connect(cfg["db_path"])
-    st = {"reverted": 0, "kept": 0, "errors": []}
-    try:
-        for r in _reverse_records(path):
-            src, dst = r["src"], r["dst"]
-            try:
-                if r.get("upload"):
-                    from . import storage
-                    fid = con.execute("SELECT id FROM files WHERE path=?", (dst,)).fetchone()
-                    if not fid: raise RuntimeError("Uploaded file is not indexed")
-                    storage.trash(cfg, con, [fid[0]], locked=True)
-                    st["reverted"] += 1
-                elif r["op"] == "dedupe":
-                    if r.get("parked") and os.path.exists(r["parked"]) and not os.path.exists(src):
-                        os.makedirs(os.path.dirname(src), exist_ok=True)
-                        _move(r["parked"], src); st["reverted"] += 1
-                    else:
-                        st["kept"] += 1
-                elif r["mode"] == "copy":
-                    if not os.path.exists(src):
-                        raise RuntimeError("Source file is gone; copy kept")
-                    if r["op"] == "tree":
-                        if _tree_stats(dst) != (r["files"], r["size"]):
-                            raise RuntimeError("Folder changed after import; not deleted")
-                        shutil.rmtree(dst)
-                        drop_tree(con, dst)
-                        ids = []
-                    else:
-                        s2 = os.stat(dst)
-                        if s2.st_size != r["size"] or abs(s2.st_mtime - r["mtime"]) > 1:
-                            raise RuntimeError("File changed after import; not deleted")
-                        os.remove(dst)
-                        ids = [x[0] for x in con.execute("SELECT id FROM files WHERE path=?", (dst,))]
-                    drop_rows(con, ids); st["reverted"] += 1
-                else:
-                    if os.path.lexists(src):
-                        raise RuntimeError("A file already exists at the original location")
-                    os.makedirs(os.path.dirname(src), exist_ok=True)
-                    _move(dst, src)
-                    if ix.in_scope(src) or "trash_state" in r:
-                        ix.relocate(con, dst, src)
-                        state = r.get("trash_state")
-                        if state is not None:
-                            con.execute("UPDATE files SET trashed=?,trash_from=CASE WHEN ? IS NULL THEN NULL ELSE ? || substr(path,?) END WHERE path=? OR (path>=? AND path<?)",
-                                        (state["trashed"],state["trash_from"],state["trash_from"],len(src)+1,src,src+"/",src+"0"))
-                    else:
-                        drop_tree(con, dst)
-                    st["reverted"] += 1
-                con.commit()
-                log(f"[undo] {dst} -> {src if r['mode'] == 'move' else '(removed)'}")
-            except Exception as e:
-                con.rollback()
-                st["errors"].append(f"{dst}: {e}")
-                log(f"[undo error] {dst}: {e}")
-        tags.prune(con); con.commit()
-    finally:
-        con.close()
-    os.rename(path, path + ".undone")
-    return st

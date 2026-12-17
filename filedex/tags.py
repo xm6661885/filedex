@@ -123,18 +123,91 @@ def tree(con, parent=None, query="", **flt):
     counts = {}
     b = db._build(con, query, **flt)
     w = " AND ".join(b["where"])
+    plain_files = b["frm"] == "FROM files f" and not b["use_fts"]
+    # When a query or FTS filter is active, materialize the matching file set once so we
+    # never repeat expensive LIKE/FTS scans across own tags, folder ranges, total, and untagged.
+    use_cte = not plain_files or bool(query and query.strip())
+    ranges = []
     if owner:
-        values = ",".join(f"({d},{k})" for d, k in owner.items())
-        own = (f"SELECT o.c AS c, f.id AS id, f.size AS sz {b['frm']} "
-               f"JOIN file_tags ft ON ft.file_id=f.id JOIN o ON o.d=ft.tag_id {'WHERE ' + w if w else ''}")
-        args = list(b["args"])
-        # files inside a folder carrying the child tag (or a descendant) count for it too
         ranges = [(p + "/", p + "0", owner[t]) for p, t in con.execute(
             "SELECT DISTINCT d.path, ft.tag_id FROM file_tags ft JOIN files d ON d.id=ft.file_id "
             f"WHERE d.is_dir=1 AND d.trashed IS NULL AND ft.tag_id IN ({db._ids(owner)})")]
+    if use_cte:
+        # One scan to collect matched (id, size, path) rows, then all counts run over that small set.
+        matched = con.execute(f"SELECT f.id, f.size, f.path {b['frm']} {'WHERE ' + w if w else ''}", b["args"]).fetchall()
+        by_id = {r[0]: (r[1], r[2]) for r in matched}
+        if owner and by_id:
+            # Direct/own tag hits among matched files
+            child_files = {}  # child_tag_id -> set of file_ids
+            mids = list(by_id)
+            for i in range(0, len(mids), 500):
+                for fid, tid in con.execute(
+                    f"SELECT file_id, tag_id FROM file_tags WHERE file_id IN ({db._ids(mids[i:i + 500])}) "
+                    f"AND tag_id IN ({db._ids(owner)})"
+                ):
+                    child_files.setdefault(owner[tid], set()).add(fid)
+            if ranges:
+                for fid, (_, path) in by_id.items():
+                    for lo, hi, cid in ranges:
+                        if lo <= path < hi:
+                            child_files.setdefault(cid, set()).add(fid)
+            counts = {cid: (len(fids), sum(by_id[fid][0] or 0 for fid in fids)) for cid, fids in child_files.items()}
+        meta = {r["id"]: r for r in con.execute(f"SELECT * FROM tags WHERE id IN ({db._ids(kids + ([pid] if pid else []))})")}
+        children = [{**_row(meta[k]), "count": counts.get(k, (0, 0))[0], "size": counts.get(k, (0, 0))[1],
+                     "has_children": bool(idx.children.get(k))} for k in kids]
+        children.sort(key=lambda c: (c["ord"] == 0, c["ord"], -c["count"], c["name"].lower()))
+        out = {"tag": _row(meta[pid]) if pid else None, "children": children,
+               "path": _crumbs(parent) if parent else []}
+        if pid:
+            p_sub = set(idx.subtree(pid))
+            p_kids = p_sub - {pid}
+            p_ranges = db._tagged_dirs(con, list(p_sub))
+            k_ranges = db._tagged_dirs(con, list(p_kids)) if p_kids else []
+            tagged_p, tagged_k = set(), set()
+            mids = list(by_id)
+            for i in range(0, len(mids), 500):
+                for fid, tid in con.execute(
+                    f"SELECT file_id, tag_id FROM file_tags WHERE file_id IN ({db._ids(mids[i:i + 500])}) "
+                    f"AND tag_id IN ({db._ids(p_sub)})"
+                ):
+                    tagged_p.add(fid)
+                    if tid in p_kids:
+                        tagged_k.add(fid)
+            for fid, (_, path) in by_id.items():
+                if any(lo <= path < hi for lo, hi in p_ranges):
+                    tagged_p.add(fid)
+                if k_ranges and any(lo <= path < hi for lo, hi in k_ranges):
+                    tagged_k.add(fid)
+            out["total"] = len(tagged_p)
+            out["direct"] = len(tagged_p - tagged_k)
+        else:
+            out["total"] = len(by_id)
+            if not by_id:
+                out["untagged"] = 0
+            else:
+                any_tagged = set()
+                mids = list(by_id)
+                for i in range(0, len(mids), 500):
+                    any_tagged.update(r[0] for r in con.execute(
+                        f"SELECT DISTINCT file_id FROM file_tags WHERE file_id IN ({db._ids(mids[i:i + 500])})"))
+                all_ranges = db._tagged_dirs(con, None)
+                if all_ranges:
+                    for fid, (_, path) in by_id.items():
+                        if fid not in any_tagged and any(lo <= path < hi for lo, hi in all_ranges):
+                            any_tagged.add(fid)
+                out["untagged"] = len(by_id) - len(any_tagged)
+        return out
+
+    if owner:
+        values = ",".join(f"({d},{k})" for d, k in owner.items())
+        # CROSS JOIN forces SQLite to drive from o -> idx_ft_tag -> files PK (avoids o × files scan).
+        own = (f"SELECT o.c AS c, f.id AS id, f.size AS sz FROM o "
+               f"CROSS JOIN file_tags ft ON ft.tag_id=o.d CROSS JOIN files f ON f.id=ft.file_id "
+               f"{'WHERE ' + w if w else ''}")
+        args = list(b["args"])
         if ranges:
             rv = ",".join("(?,?,%d)" % c for _, _, c in ranges)
-            own += (f" UNION SELECT r.c, f.id, f.size {b['frm']} JOIN r ON f.path>=r.lo AND f.path<r.hi "
+            own += (f" UNION SELECT r.c, f.id, f.size FROM r CROSS JOIN files f ON f.path>=r.lo AND f.path<r.hi "
                     f"{'WHERE ' + w if w else ''}")
             args = [x for lo, hi, _ in ranges for x in (lo, hi)] + args + b["args"]
         sql = (f"WITH o(d,c) AS (VALUES {values}){', r(lo,hi,c) AS (VALUES ' + rv + ')' if ranges else ''} "
@@ -169,22 +242,66 @@ def _crumbs(name):
     return [{"name": "/".join(parts[:i + 1]), "label": p} for i, p in enumerate(parts)]
 
 
+def _tag_rollup(con):
+    """Compute rolled-up live file counts (including sub-tags and files inside tagged folders)
+    and most recent non-rule usage timestamp per tag id in one fast pass."""
+    idx = db.tag_index(con)
+    files_by_tid = {}   # tid -> set of file ids
+    last_by_tid = {}    # tid -> max created ts (non-rule)
+    for tid, fid, src, ts in con.execute(
+        "SELECT ft.tag_id, ft.file_id, ft.source, ft.created FROM file_tags ft "
+        "JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND f.is_dir=0"
+    ):
+        files_by_tid.setdefault(tid, set()).add(fid)
+        if not src.startswith("rule:") and ts > last_by_tid.get(tid, 0):
+            last_by_tid[tid] = ts
+    # Folder tags apply to all live files inside the folder
+    dir_cache = {}
+    for tid, path, src, ts in con.execute(
+        "SELECT ft.tag_id, d.path, ft.source, ft.created FROM file_tags ft "
+        "JOIN files d ON d.id=ft.file_id WHERE d.trashed IS NULL AND d.is_dir=1"
+    ):
+        if path not in dir_cache:
+            dir_cache[path] = [r[0] for r in con.execute(
+                "SELECT id FROM files WHERE trashed IS NULL AND is_dir=0 AND path>=? AND path<?",
+                (path + "/", path + "0"))]
+        if dir_cache[path]:
+            files_by_tid.setdefault(tid, set()).update(dir_cache[path])
+        if not src.startswith("rule:") and ts > last_by_tid.get(tid, 0):
+            last_by_tid[tid] = ts
+    # Roll up sets bottom-up (every tag's files count toward all of its ancestors)
+    rolled = {tid: set(fids) for tid, fids in files_by_tid.items()}
+    for tid, fids in list(files_by_tid.items()):
+        par = idx.by_id.get(tid, (None, None))[1]
+        while par is not None:
+            rolled.setdefault(par, set()).update(fids)
+            par = idx.by_id.get(par, (None, None))[1]
+    return {tid: len(s) for tid, s in rolled.items()}, last_by_tid
+
+
 def listing(con, prefix="", limit=200):
-    """Flat list for autocomplete: [{name, count, pinned, fav}] (count = direct links;
-    fav = favorites position, 0 = not a favorite)."""
+    """Flat list for autocomplete & tag editor: [{name, count, pinned, fav, last_used}].
+    count = rolled-up live files (direct + sub-tags + tagged folders); last_used = latest
+    non-rule tag application timestamp (falls back to tag created time)."""
     like = db._esc(prefix)[1:] if prefix else "%"
-    rows = con.execute("SELECT t.name, t.pinned, (SELECT count(DISTINCT file_id) FROM file_tags ft JOIN files f ON f.id=ft.file_id WHERE f.trashed IS NULL AND ft.tag_id=t.id) n, t.fav "
-                       "FROM tags t WHERE t.name LIKE ? ESCAPE '\\' OR t.name LIKE ? ESCAPE '\\' "
-                       "ORDER BY n DESC, t.name LIMIT ?", (like, "%/" + like, int(limit))).fetchall()
-    return [{"name": r[0], "pinned": bool(r[1]), "count": r[2], "fav": r[3]} for r in rows]
+    rows = con.execute("SELECT t.id, t.name, t.pinned, t.fav, t.created, t.ord, t.hidden "
+                       "FROM tags t WHERE t.name LIKE ? ESCAPE '\\' OR t.name LIKE ? ESCAPE '\\'",
+                       (like, "%/" + like)).fetchall()
+    counts, last_used = _tag_rollup(con)
+    out = [{"name": r[1], "pinned": bool(r[2]), "count": counts.get(r[0], 0), "fav": r[3],
+            "last_used": last_used.get(r[0], r[4]), "ord": r[5], "hidden": bool(r[6])} for r in rows]
+    out.sort(key=lambda x: (-x["count"], x["name"].lower()))
+    return out[:int(limit)]
 
 
 def favorites(con):
     """Favorite tags in their saved order: [{name, count, color}]. The edit page offers
     them first."""
-    return [{"name": r[0], "color": r[1], "count": r[2]} for r in con.execute(
-        "SELECT t.name, t.color, (SELECT count(DISTINCT file_id) FROM file_tags ft JOIN files f ON f.id=ft.file_id "
-        "WHERE f.trashed IS NULL AND ft.tag_id=t.id) FROM tags t WHERE t.fav>0 ORDER BY t.fav, t.name")]
+    rows = con.execute("SELECT id, name, color FROM tags WHERE fav>0 ORDER BY fav, name").fetchall()
+    if not rows:
+        return []
+    counts, _ = _tag_rollup(con)
+    return [{"name": r[1], "color": r[2], "count": counts.get(r[0], 0)} for r in rows]
 
 
 def set_favorites(con, names):

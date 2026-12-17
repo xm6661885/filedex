@@ -63,17 +63,13 @@ export async function act<T>(label: string, fn: () => Promise<T>, done?: string 
   }
 }
 
-// ---------- status polling (job chip, extraction progress, soft refresh when extraction moves)
+// ---------- status polling (job chip, extraction progress)
 let timer: number | undefined
-let lastPending: number | null = null
 export async function pollStatus() {
   clearTimeout(timer)
   if (!authed.value || document.hidden) return
   try {
-    const s = await get<Status>('/api/status', undefined, { quiet: true })
-    if (lastPending != null && s.pending < lastPending) filesVer.value++
-    lastPending = s.pending
-    status.value = s
+    status.value = await get<Status>('/api/status', undefined, { quiet: true })
   } catch { /* offline */ }
   timer = window.setTimeout(pollStatus, status.value?.busy ? 3000 : 10000)
 }

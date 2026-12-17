@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { fileUrl, get, thumbUrl } from '../lib/api'
 import { href } from '../lib/router'
-import { filesVer, tagsVer } from '../lib/store'
+import { filesVer, status, tagsVer } from '../lib/store'
 import type { FileDetail, FileRow } from '../lib/types'
 import { WEB_IMG, WEB_VID, cls, dt, extOf, hs, kindOf } from '../lib/util'
 import * as Ic from './icons'
@@ -88,7 +88,15 @@ export function Preview({ id, rows, onClose, onNav, onEdit, onTag }:
 
 function Stage({ d }: { d: FileDetail }) {
   const e = extOf(d), k = kindOf(d), url = fileUrl(d.id, true)
-  if (!d.exists) return <div class="pv-none"><FileIcon r={d} size={48} /><p>The file is no longer on disk.</p></div>
+  if (!d.exists) {
+    if (status.value?.storage_available === false) {
+      return <div class="pv-none">
+        {d.thumb ? <img class="pv-media" src={thumbUrl(d.id, 1024)} alt="" /> : <FileIcon r={d} size={48} />}
+        <p>Storage is disconnected. Reconnect the storage drive to preview the original file.</p>
+      </div>
+    }
+    return <div class="pv-none"><FileIcon r={d} size={48} /><p>The file is no longer on disk.</p></div>
+  }
   if (k === 'image') return <ImageView key={d.id} src={WEB_IMG.has(e) && d.size < 25e6 ? url : thumbUrl(d.id, 1024)} alt={d.name} />
   if (k === 'video') return WEB_VID.has(e) ? <video class="pv-media" src={url} controls preload="metadata" poster={d.thumb ? thumbUrl(d.id, 640) : undefined} />
     : <div class="pv-none">{d.thumb ? <img class="pv-media" src={thumbUrl(d.id, 1024)} alt="" /> : <FileIcon r={d} size={48} />}<p>The browser can't play {e} files. Download it to watch.</p></div>

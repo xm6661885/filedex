@@ -159,7 +159,7 @@ def cmd_index(a, cfg):
         if fd is None:
             for x in fds.values(): os.close(x)
             raise SystemExit("another indexer is running (the daemon?). Use --wait, or "
-                             "`systemctl --user restart filedex` / web UI to trigger a rescan.")
+                             "restart the filedex service in svc-panel / web UI to trigger a rescan.")
         fds[kind] = fd
     if not (a.no_keywords or a.scan_only):  # keyword phase: skip if a keyword run (web) has it
         fd = acquire_lock(cfg, kind="keywords")
@@ -509,7 +509,7 @@ def main(argv=None):
     p.set_defaults(fn=cmd_embed)
     s = sub.add_parser("config", help="config helpers"); s.add_argument("action", choices=["path", "show"])
     s.set_defaults(fn=cmd_config)
-    sub.add_parser("serve", help="run web UI + Inbox/extraction scheduler (systemd)").set_defaults(fn=cmd_serve)
+    sub.add_parser("serve", help="run web UI + Inbox/extraction scheduler (run by svc-panel)").set_defaults(fn=cmd_serve)
 
     from . import cli_tags, cli_library, cli_storage
     cli_tags.register(sub, add_filters)

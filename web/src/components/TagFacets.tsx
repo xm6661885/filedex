@@ -16,11 +16,12 @@ export function TagFacets({ q, filters, types }: { q: string; filters: Q; types?
   const [t, setT] = useState<TagTree | null>(null)
   const [ext, setExt] = useState<[string, number][]>([])
   const [more, setMore] = useState(false)
-  const key = JSON.stringify([q, filters, parent])
+  const { mode: _mode, ...facetFlt } = filters
+  const key = JSON.stringify([q, facetFlt, parent])
   useEffect(() => {
     const ac = new AbortController()
-    get<TagTree>('/api/tags/tree', { ...filters, q, parent: parent || null }, { signal: ac.signal, quiet: true }).then(setT).catch(() => setT(null))
-    if (types) get<any>('/api/facets', { ...filters, q, by: 'ext', limit: 12 }, { signal: ac.signal, quiet: true })
+    get<TagTree>('/api/tags/tree', { ...facetFlt, q, parent: parent || null }, { signal: ac.signal, quiet: true }).then(setT).catch(() => setT(null))
+    if (types) get<any>('/api/facets', { ...facetFlt, q, by: 'ext', limit: 12 }, { signal: ac.signal, quiet: true })
       .then((r) => setExt((r.rows || r || []).map((x: any) => [x.key ?? x.value ?? x[0], x.count ?? x.n ?? x[1]]))).catch(() => setExt([]))
     return () => ac.abort()
   }, [key, tagsVer.value, filesVer.value])

@@ -1,11 +1,9 @@
 """Managed store. All public mutations own the bulk lock (or accept locked=True).
 
-Moves use rename, preserve database ids and write library-compatible JSONL records.
+Moves use rename and preserve database ids.
 Filesystem checks use real paths and reject symlinks and internal paths.
 """
-import contextlib
 import functools
-import json
 import os
 import secrets
 import shutil
@@ -17,6 +15,11 @@ from .indexer import Indexer, drop_rows
 
 def root(cfg):
     return os.path.realpath(os.path.expanduser(cfg['storage']['root']))
+
+
+def is_available(cfg):
+    """True when the configured storage root directory is currently mounted/accessible."""
+    return os.path.isdir(root(cfg))
 
 
 def categories(cfg):
@@ -132,17 +135,7 @@ def _item(cfg, con, fid, trashed=False):
     return r
 
 
-@contextlib.contextmanager
-def _journal(cfg):
-    from .library import journal_dir
-    d = journal_dir(cfg)
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(4) + '.jsonl')
-    with open(p, 'x', encoding='utf-8') as f:
-        yield p, f
-
-
-def _move(cfg, con, src, dst, journal, trash_state=None):
+def _move(cfg, con, src, dst, trash_state=None):
     confined(cfg, src, internal=True); confined(cfg, dst, internal=True)
     if os.path.lexists(dst):
         raise FileExistsError('Target name already exists')
@@ -154,9 +147,6 @@ def _move(cfg, con, src, dst, journal, trash_state=None):
     if is_dir:
         for p, _, _, d in ix._walk(src):
             (ix.register_dir if d else ix.register)(con, p)
-    before = con.execute('SELECT trashed,trash_from FROM files WHERE path=?', (src,)).fetchone()
-    rec = {'upload': os.path.basename(src).startswith('.fdx-up-'), 'trash_state': dict(before), 'op': 'tree' if is_dir else 'move', 'mode': 'move', 'src': src, 'dst': dst,
-           'tags': [], 'size': 0 if is_dir else os.stat(src).st_size, 'mtime': os.stat(src).st_mtime}
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     os.rename(src, dst)
     try:
@@ -167,15 +157,19 @@ def _move(cfg, con, src, dst, journal, trash_state=None):
                         (stamp, original, original, len(dst) + 1, *_tree(dst)))
         con.commit()
     except Exception:
-        con.rollback(); os.rename(dst, src)
+        con.rollback()
+        try:
+            if os.path.lexists(dst) and not os.path.lexists(src):
+                os.rename(dst, src)
+        except OSError:
+            pass
         raise
-    journal.write(json.dumps(rec, ensure_ascii=False) + '\n'); journal.flush(); os.fsync(journal.fileno())
     return con.execute('SELECT id FROM files WHERE path=?', (dst,)).fetchone()[0]
 
 
 @mutation
 def place(cfg, con, src, name, directory=None, tag_names=()):
-    """Publish a staged upload into Inbox, journal it, and register all parent dirs."""
+    """Publish a staged upload into Inbox and register all parent dirs."""
     directory = directory or inbox(cfg)
     confined(cfg, directory)
     if directory != inbox(cfg) and not directory.startswith(inbox(cfg) + '/'):
@@ -188,8 +182,7 @@ def place(cfg, con, src, name, directory=None, tag_names=()):
         if cur == inbox(cfg): break
         cur = os.path.dirname(cur)
     dst = free_name(directory, name)
-    with _journal(cfg) as (_, j):
-        fid = _move(cfg, con, src, dst, j)
+    fid = _move(cfg, con, src, dst)
     if tag_names:
         # inside an uploaded folder the tags go on its top folder (inherited by its contents)
         top = os.path.join(inbox(cfg), os.path.relpath(directory, inbox(cfg)).split(os.sep)[0]) if directory != inbox(cfg) else None
@@ -205,91 +198,109 @@ def add_file(cfg, con, src, name=None, tag_names=(), move=False, wait=600):
         raise ValueError(f'Not a regular file: {src}')
     name = valid_name(name or os.path.basename(src))
     names = [db.norm_tag(t) for t in tag_names if t.strip()]
+    valid_name(cfg['storage']['inbox'])
+    dst_inbox = confined(cfg, inbox(cfg))
     deadline = time.time() + max(0, wait)
     while (fd := util.acquire_lock(cfg)) is None:
         if time.time() >= deadline:
             raise BlockingIOError('Another job is running')
         time.sleep(5)
     tmp = None
+    renamed_src = False
     try:
-        os.makedirs(inbox(cfg), exist_ok=True)
-        tmp = os.path.join(inbox(cfg), '.fdx-up-' + secrets.token_hex(8))
-        if move and os.stat(src).st_dev == os.stat(inbox(cfg)).st_dev:
+        os.makedirs(dst_inbox, exist_ok=True)
+        tmp = os.path.join(dst_inbox, '.fdx-up-' + secrets.token_hex(8))
+        if move and os.stat(src).st_dev == os.stat(dst_inbox).st_dev:
             os.rename(src, tmp)
+            renamed_src = True
         else:
             shutil.copyfile(src, tmp)
             shutil.copystat(src, tmp)
-            if move: os.unlink(src)
-        return place(cfg, con, tmp, name, None, names, locked=True)
+        out = place(cfg, con, tmp, name, None, names, locked=True)
+        if move and not renamed_src:
+            os.unlink(src)
+        return out
+    except Exception:
+        if renamed_src and tmp and os.path.exists(tmp) and not os.path.lexists(src):
+            try:
+                os.rename(tmp, src)
+            except OSError:
+                pass
+        raise
     finally:
-        if tmp and os.path.exists(tmp): os.unlink(tmp)
+        if tmp and os.path.exists(tmp) and not renamed_src:
+            os.unlink(tmp)
         os.close(fd)
 
 
 @mutation
-def organize(cfg, con, items, tag_names=()):
-    if not isinstance(items, list) or len(items) > 20000 or any(not isinstance(i, dict) or type(i.get('id')) is not int or i['id'] <= 0 for i in items):
-        raise ValueError('items must be a list of objects with id')
+def organize(cfg, con, items=None, tag_names=(), all=False):
     if not isinstance(tag_names, (list, tuple)):
         raise ValueError('tags must be a list')
     names = [db.norm_tag(t) for t in tag_names]
     moved, errors = [], []
     cats = {c['name']: c for c in categories(cfg)}
-    for item in items:
-        cat = item.get('category')
-        if cat is not None and not isinstance(cat, str):
-            raise ValueError('category must be a string')
-        row = con.execute('SELECT is_dir FROM files WHERE id=? AND trashed IS NULL', (item['id'],)).fetchone()
-        if row and row['is_dir'] and cat in cats and not cats[cat].get('dirs'):
-            raise ValueError('Folders can only go to a dirs category or be split')
-    with _journal(cfg) as (jp, j):
+    if all:
+        dir_cat = next((c['name'] for c in categories(cfg) if c.get('dirs')), 'split')
+        rows = con.execute('SELECT id, is_dir FROM files WHERE dir=? AND trashed IS NULL ORDER BY id', (inbox(cfg),)).fetchall()
+        items = [{'id': r['id'], 'category': dir_cat if r['is_dir'] else None} for r in rows]
+    else:
+        if not isinstance(items, list) or len(items) > 20000 or any(not isinstance(i, dict) or type(i.get('id')) is not int or i['id'] <= 0 for i in items):
+            raise ValueError('items must be a list of objects with id')
         for item in items:
-            fid = item.get('id')
-            try:
-                r = _item(cfg, con, fid)
-                src = r['path']
-                if os.path.dirname(src) != inbox(cfg):
-                    raise ValueError('Select a top-level Inbox item')
-                cat = item.get('category') or (category_for_name(cfg, r['name']) if not r['is_dir'] else None)
-                if r['is_dir'] and cat == 'split':
-                    ix = Indexer(cfg, log=lambda m: None)
-                    # folder tags (the folder itself and tagged sub-folders) move onto the files
-                    dtags = {}
-                    for dp, tn in con.execute("SELECT d.path, t.name FROM files d JOIN file_tags ft ON ft.file_id=d.id JOIN tags t ON t.id=ft.tag_id "
-                                              "WHERE d.is_dir=1 AND (d.path=? OR (d.path>=? AND d.path<?))", _tree(src)):
-                        dtags.setdefault(dp, []).append(tn)
-                    # scandir walker holds only the active directory entries.
-                    for p, name, _, isd in ix._walk(src):
-                        if isd: continue
-                        confined(cfg, p)
-                        rel = os.path.relpath(os.path.dirname(p), inbox(cfg))
-                        dst = free_name(os.path.join(root(cfg), category_for_name(cfg, name)), name)
-                        out_id = _move(cfg, con, p, dst, j)
-                        up = [t for d, ts in dtags.items() if p.startswith(d + '/') for t in ts]
-                        tags.add(con, [out_id], names + up + [rel], 'manual')
-                        con.commit(); moved.append({'id': out_id, 'path': dst})
-                    # Never remove directories containing excluded/unindexed files.
-                    for dp, _, _ in os.walk(src, topdown=False):
-                        try:
-                            os.rmdir(dp)
-                        except OSError:
-                            continue
-                        for rr in con.execute('SELECT id FROM files WHERE path=?', (dp,)):
-                            drop_rows(con, [rr[0]])
-                    con.commit()
-                    continue
-                if cat not in cats:
-                    raise ValueError('Unknown category, or folders need a dirs category / split')
-                if r['is_dir'] and not cats[cat].get('dirs'):
-                    raise ValueError('Folders can only go to a dirs category or be split')
-                dst = free_name(os.path.join(root(cfg), cat), r['name'])
-                _move(cfg, con, src, dst, j)
-                # a folder's tags apply to everything inside it, so tag the folder once
-                if names: tags.add(con, [fid], names, 'manual')
-                con.commit(); moved.append({'id': fid, 'path': dst})
-            except (ValueError, KeyError, OSError) as e:
-                errors.append({'id': fid, 'error': str(e)})
-    return {'ok': True, 'moved': moved, 'errors': errors, 'journal': jp}
+            cat = item.get('category')
+            if cat is not None and not isinstance(cat, str):
+                raise ValueError('category must be a string')
+            row = con.execute('SELECT is_dir FROM files WHERE id=? AND trashed IS NULL', (item['id'],)).fetchone()
+            if row and row['is_dir'] and cat in cats and not cats[cat].get('dirs'):
+                raise ValueError('Folders can only go to a dirs category or be split')
+    for item in items:
+        fid = item.get('id')
+        try:
+            r = _item(cfg, con, fid)
+            src = r['path']
+            if os.path.dirname(src) != inbox(cfg):
+                raise ValueError('Select a top-level Inbox item')
+            cat = item.get('category') or (category_for_name(cfg, r['name']) if not r['is_dir'] else None)
+            if r['is_dir'] and cat == 'split':
+                ix = Indexer(cfg, log=lambda m: None)
+                # folder tags (the folder itself and tagged sub-folders) move onto the files
+                dtags = {}
+                for dp, tn in con.execute("SELECT d.path, t.name FROM files d JOIN file_tags ft ON ft.file_id=d.id JOIN tags t ON t.id=ft.tag_id "
+                                          "WHERE d.is_dir=1 AND (d.path=? OR (d.path>=? AND d.path<?))", _tree(src)):
+                    dtags.setdefault(dp, []).append(tn)
+                # scandir walker holds only the active directory entries.
+                for p, name, _, isd in ix._walk(src):
+                    if isd: continue
+                    confined(cfg, p)
+                    rel = os.path.relpath(os.path.dirname(p), inbox(cfg))
+                    dst = free_name(os.path.join(root(cfg), category_for_name(cfg, name)), name)
+                    out_id = _move(cfg, con, p, dst)
+                    up = [t for d, ts in dtags.items() if p.startswith(d + '/') for t in ts]
+                    tags.add(con, [out_id], names + up + [rel], 'manual')
+                    con.commit(); moved.append({'id': out_id, 'path': dst})
+                # Never remove directories containing excluded/unindexed files.
+                for dp, _, _ in os.walk(src, topdown=False):
+                    try:
+                        os.rmdir(dp)
+                    except OSError:
+                        continue
+                    for rr in con.execute('SELECT id FROM files WHERE path=?', (dp,)):
+                        drop_rows(con, [rr[0]])
+                con.commit()
+                continue
+            if cat not in cats:
+                raise ValueError('Unknown category, or folders need a dirs category / split')
+            if r['is_dir'] and not cats[cat].get('dirs'):
+                raise ValueError('Folders can only go to a dirs category or be split')
+            dst = free_name(os.path.join(root(cfg), cat), r['name'])
+            _move(cfg, con, src, dst)
+            # a folder's tags apply to everything inside it, so tag the folder once
+            if names: tags.add(con, [fid], names, 'manual')
+            con.commit(); moved.append({'id': fid, 'path': dst})
+        except (ValueError, KeyError, OSError) as e:
+            errors.append({'id': fid, 'error': str(e)})
+    return {'ok': True, 'moved': moved, 'errors': errors}
 
 
 @mutation
@@ -305,52 +316,50 @@ def rename(cfg, con, fid, name):
         directory = os.path.join(root(cfg), category_for_name(cfg, name))
     dst = os.path.join(directory, name)
     if dst != src:
-        with _journal(cfg) as (_, j): _move(cfg, con, src, dst, j)
+        _move(cfg, con, src, dst)
     return {'ok': True, 'id': int(fid), 'path': dst, 'category': category_of_path(cfg, dst)}
 
 
 @mutation
 def move_to(cfg, con, ids, category):
     """Move filed files (not Inbox, not folders) into another flat category they fit (its own
-    extensions or its `accept` list). Ids, tags and content stay; journaled like other moves."""
+    extensions or its `accept` list). Ids, tags and content stay."""
     c = next((c for c in categories(cfg) if c['name'] == category), None)
     if not c or c.get('dirs'):
         raise ValueError('Target must be a flat category')
     moved, errors = [], []
-    with _journal(cfg) as (_, j):
-        for fid in _ids(ids):
-            try:
-                r = _item(cfg, con, fid)
-                if r['is_dir'] or os.path.dirname(r['path']) == inbox(cfg) or r['trashed'] is not None:
-                    raise ValueError('Only filed files can be moved (use File for Inbox items)')
-                if not fits(cfg, c, r['name']):
-                    raise ValueError(f"{category} doesn't hold {os.path.splitext(r['name'])[1] or 'files without extension'} (add it under Also holds)")
-                if category_of_path(cfg, r['path']) == category:
-                    continue
-                dst = free_name(os.path.join(root(cfg), category), r['name'])
-                _move(cfg, con, r['path'], dst, j)
-                moved.append({'id': int(fid), 'path': dst})
-            except (ValueError, KeyError, FileExistsError) as e:
-                errors.append({'id': fid, 'error': str(e)})
+    for fid in _ids(ids):
+        try:
+            r = _item(cfg, con, fid)
+            if r['is_dir'] or os.path.dirname(r['path']) == inbox(cfg) or r['trashed'] is not None:
+                raise ValueError('Only filed files can be moved (use File for Inbox items)')
+            if not fits(cfg, c, r['name']):
+                raise ValueError(f"{category} doesn't hold {os.path.splitext(r['name'])[1] or 'files without extension'} (add it under Also holds)")
+            if category_of_path(cfg, r['path']) == category:
+                continue
+            dst = free_name(os.path.join(root(cfg), category), r['name'])
+            _move(cfg, con, r['path'], dst)
+            moved.append({'id': int(fid), 'path': dst})
+        except (ValueError, KeyError, FileExistsError) as e:
+            errors.append({'id': fid, 'error': str(e)})
     return {'moved': moved, 'errors': errors}
 
 
 @mutation
 def trash(cfg, con, ids):
     count = 0
-    with _journal(cfg) as (_, j):
-        for fid in _ids(ids):
-            row = con.execute('SELECT trashed FROM files WHERE id=?', (int(fid),)).fetchone()
-            if row and row[0] is not None: continue  # parent already moved
-            r = _item(cfg, con, fid)
-            if r['is_dir']:
-                cat = next((c for c in categories(cfg) if c['name'] == category_of_path(cfg, r['path'])), {})
-                if os.path.dirname(r['path']) != inbox(cfg) and not (cat.get('dirs') and os.path.dirname(r['path']) == os.path.join(root(cfg), cat['name'])):
-                    raise ValueError('Only top-level folders in Inbox or a dirs category can be trashed')
-            old = r['path']; now = time.time()
-            dst = os.path.join(root(cfg), '.fdx-trash', time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(4), r['name'])
-            _move(cfg, con, old, dst, j, trash_state=(now, old))
-            count += 1
+    for fid in _ids(ids):
+        row = con.execute('SELECT trashed FROM files WHERE id=?', (int(fid),)).fetchone()
+        if row and row[0] is not None: continue  # parent already moved
+        r = _item(cfg, con, fid)
+        if r['is_dir']:
+            cat = next((c for c in categories(cfg) if c['name'] == category_of_path(cfg, r['path'])), {})
+            if os.path.dirname(r['path']) != inbox(cfg) and not (cat.get('dirs') and os.path.dirname(r['path']) == os.path.join(root(cfg), cat['name'])):
+                raise ValueError('Only top-level folders in Inbox or a dirs category can be trashed')
+        old = r['path']; now = time.time()
+        dst = os.path.join(root(cfg), '.fdx-trash', time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(4), r['name'])
+        _move(cfg, con, old, dst, trash_state=(now, old))
+        count += 1
     return {'ok': True, 'trashed': count}
 
 
@@ -371,19 +380,18 @@ def trash_items(cfg, con, offset=0, limit=100):
 @mutation
 def restore(cfg, con, ids):
     restored = []
-    with _journal(cfg) as (_, j):
-        for fid in _ids(ids):
-            r = _item(cfg, con, fid, trashed=True)
-            original = confined(cfg, r['trash_from'])
-            cat = category_of_path(cfg, original)
-            directory = os.path.dirname(original)
-            if not cat or not os.path.isdir(os.path.join(root(cfg), cat)):
-                directory = inbox(cfg)
-            dst = free_name(directory, os.path.basename(original))
-            _move(cfg, con, r['path'], dst, j, trash_state=(None, None))
-            try: os.rmdir(os.path.dirname(r['path']))
-            except OSError: pass
-            restored.append({'id': fid, 'path': dst})
+    for fid in _ids(ids):
+        r = _item(cfg, con, fid, trashed=True)
+        original = confined(cfg, r['trash_from'])
+        cat = category_of_path(cfg, original)
+        directory = os.path.dirname(original)
+        if not cat or not os.path.isdir(os.path.join(root(cfg), cat)):
+            directory = inbox(cfg)
+        dst = free_name(directory, os.path.basename(original))
+        _move(cfg, con, r['path'], dst, trash_state=(None, None))
+        try: os.rmdir(os.path.dirname(r['path']))
+        except OSError: pass
+        restored.append({'id': fid, 'path': dst})
     return {'ok': True, 'restored': restored}
 
 
@@ -419,6 +427,8 @@ def empty_trash(cfg, con, ids=None, all=False):
 
 @mutation
 def purge_trash(cfg, con):
+    if not is_available(cfg):
+        return {'ok': True, 'deleted': 0, 'unavailable': True}
     cutoff = time.time() - float(cfg['storage']['trash_days']) * 86400
     count = 0
     while True:
@@ -430,22 +440,37 @@ def purge_trash(cfg, con):
 
 
 def info(cfg, con):
-    def counts(p=None, trashed=False):
-        sql = 'SELECT count(*),coalesce(sum(size),0) FROM files WHERE is_dir=0 AND trashed IS ' + ('NOT NULL' if trashed else 'NULL')
-        args = []
-        if p:
-            sql += " AND (path>=? AND path<?)"; args.extend(_tree(p)[1:])
-        n, b = con.execute(sql, args).fetchone()
-        return {'files': n, 'bytes': b}
+    r_root = root(cfg)
+    prefix = r_root + "/"
+    plen = len(prefix)
+    # Single pass over live files grouped by top-level folder under storage root.
+    by_top = {}
+    for top, n, b in con.execute(
+        "SELECT CASE WHEN instr(substr(path, ?), '/') > 0 "
+        "THEN substr(path, ?, instr(substr(path, ?), '/') - 1) ELSE '' END AS top, "
+        "count(*), coalesce(sum(size), 0) "
+        "FROM files WHERE is_dir=0 AND trashed IS NULL AND path>=? AND path<? GROUP BY top",
+        (plen + 1, plen + 1, plen + 1, prefix, r_root + "0"),
+    ):
+        by_top[top] = {'files': n, 'bytes': b}
+    tr_n, tr_b = con.execute('SELECT count(*), coalesce(sum(size),0) FROM files WHERE is_dir=0 AND trashed IS NOT NULL').fetchone()
+    dir_cats = [os.path.join(r_root, c['name']) for c in categories(cfg) if c.get('dirs')]
+    dir_counts = {}
+    if dir_cats:
+        q = ",".join("?" * len(dir_cats))
+        dir_counts = dict(con.execute(f"SELECT dir, count(*) FROM files WHERE trashed IS NULL AND is_dir=1 AND dir IN ({q}) GROUP BY dir", dir_cats))
     cats = []
     for c in categories(cfg):
-        p = os.path.join(root(cfg), c['name'])
-        folders = con.execute('SELECT count(*) FROM files WHERE dir=? AND is_dir=1 AND trashed IS NULL', (p,)).fetchone()[0] if c.get('dirs') else 0
-        cats.append({'name': c['name'], 'ext': c.get('ext', []), 'accept': c.get('accept', []), 'dirs': bool(c.get('dirs')), 'default': bool(c.get('default')), **counts(p), 'folders': folders})
-    disk_path = root(cfg)
+        p = os.path.join(r_root, c['name'])
+        st = by_top.get(c['name'], {'files': 0, 'bytes': 0})
+        cats.append({'name': c['name'], 'ext': c.get('ext', []), 'accept': c.get('accept', []), 'dirs': bool(c.get('dirs')),
+                     'default': bool(c.get('default')), **st, 'folders': dir_counts.get(p, 0)})
+    disk_path = r_root
     while not os.path.exists(disk_path): disk_path = os.path.dirname(disk_path)
     usage = shutil.disk_usage(disk_path)
-    return {'root': root(cfg), 'inbox': {'name': cfg['storage']['inbox'], **counts(inbox(cfg))}, 'trash': counts(trashed=True), 'free_bytes': usage.free, 'total_bytes': usage.total, 'categories': cats}
+    inb = by_top.get(cfg['storage']['inbox'], {'files': 0, 'bytes': 0})
+    return {'root': r_root, 'inbox': {'name': cfg['storage']['inbox'], **inb}, 'trash': {'files': tr_n, 'bytes': tr_b},
+            'free_bytes': usage.free, 'total_bytes': usage.total, 'categories': cats}
 
 
 def inbox_items(cfg, con, sort='mtime', offset=0, limit=100):
@@ -469,6 +494,8 @@ def inbox_items(cfg, con, sort='mtime', offset=0, limit=100):
 
 @mutation
 def poll_inbox(cfg, con):
+    if not is_available(cfg):
+        return {'registered': 0, 'removed': 0, 'unavailable': True}
     ix = Indexer({**cfg, 'follow_symlinks': False}, log=lambda m: None)
     added = removed = processed = 0
     if os.path.isdir(inbox(cfg)):
@@ -510,22 +537,21 @@ def rebalance_plan(cfg, con, limit=2000):
 @mutation
 def rebalance(cfg, con, stop=None):
     count = 0
-    with _journal(cfg) as (jp, j):
-        for c in categories(cfg):
-            if c.get('dirs'): continue
-            last_id = 0
-            directory = os.path.join(root(cfg), c['name'])
-            while True:
-                rows = con.execute('SELECT id,path,name FROM files WHERE dir=? AND id>? AND is_dir=0 AND trashed IS NULL ORDER BY id LIMIT 200', (directory, last_id)).fetchall()
-                if not rows: break
-                last_id = rows[-1]['id']
-                for r in rows:
-                    if stop and stop.is_set(): return {'moved': count, 'journal': jp}
-                    if fits(cfg, c, r['name']): continue
-                    category = category_for_name(cfg, r['name'])
-                    dst = free_name(os.path.join(root(cfg), category), r['name'])
-                    _move(cfg, con, r['path'], dst, j); count += 1
-    return {'moved': count, 'journal': jp}
+    for c in categories(cfg):
+        if c.get('dirs'): continue
+        last_id = 0
+        directory = os.path.join(root(cfg), c['name'])
+        while True:
+            rows = con.execute('SELECT id,path,name FROM files WHERE dir=? AND id>? AND is_dir=0 AND trashed IS NULL ORDER BY id LIMIT 200', (directory, last_id)).fetchall()
+            if not rows: break
+            last_id = rows[-1]['id']
+            for r in rows:
+                if stop and stop.is_set(): return {'moved': count}
+                if fits(cfg, c, r['name']): continue
+                category = category_for_name(cfg, r['name'])
+                dst = free_name(os.path.join(root(cfg), category), r['name'])
+                _move(cfg, con, r['path'], dst); count += 1
+    return {'moved': count}
 
 
 @mutation
@@ -556,21 +582,20 @@ def save_categories(cfg, con, items):
                 with os.scandir(dp) as it:
                     if files or any(e.is_symlink() for e in it):
                         raise FileExistsError('Category folder is not empty; cannot delete')
-    with _journal(cfg) as (_, j):
-        for c in items:
-            src, dst = os.path.join(root(cfg), c.get('old_name', c['name'])), os.path.join(root(cfg), c['name'])
-            confined(cfg, dst)
-            if src != dst and os.path.exists(src): _move(cfg, con, src, dst, j)
-            else: os.makedirs(dst, exist_ok=True)
-            Indexer(cfg, log=lambda m: None).register_dir(con, dst)
-        for n in dropped:
-            p = os.path.join(root(cfg), n)
-            if os.path.isdir(p):
-                for dp, _, _ in os.walk(p, topdown=False): os.rmdir(dp)
-            while True:
-                rows = [r['id'] for r in con.execute("SELECT id FROM files WHERE path=? OR (path>=? AND path<?) LIMIT 200", _tree(p))]
-                if not rows: break
-                drop_rows(con, rows)
+    for c in items:
+        src, dst = os.path.join(root(cfg), c.get('old_name', c['name'])), os.path.join(root(cfg), c['name'])
+        confined(cfg, dst)
+        if src != dst and os.path.exists(src): _move(cfg, con, src, dst)
+        else: os.makedirs(dst, exist_ok=True)
+        Indexer(cfg, log=lambda m: None).register_dir(con, dst)
+    for n in dropped:
+        p = os.path.join(root(cfg), n)
+        if os.path.isdir(p):
+            for dp, _, _ in os.walk(p, topdown=False): os.rmdir(dp)
+        while True:
+            rows = [r['id'] for r in con.execute("SELECT id FROM files WHERE path=? OR (path>=? AND path<?) LIMIT 200", _tree(p))]
+            if not rows: break
+            drop_rows(con, rows)
     new_items = [{k: v for k, v in c.items() if k in ('name', 'ext', 'dirs', 'default', 'accept') and v not in ([], None)} for c in items]
     updated = {**cfg, 'storage': {**cfg['storage'], 'categories': new_items}}
     config.save(updated)
@@ -610,9 +635,8 @@ def fix(cfg, con, paths):
     allowed = {p['path'] for p in check(cfg, con)['problems']}
     if any(p not in allowed for p in paths): raise ValueError('Path is not in the current check report')
     moved = []
-    with _journal(cfg) as (jp, j):
-        for p in dict.fromkeys(paths):
-            confined(cfg, p)
-            dst = free_name(inbox(cfg), os.path.basename(p))
-            fid = _move(cfg, con, p, dst, j); moved.append({'id': fid, 'path': dst})
-    return {'ok': True, 'moved': moved, 'journal': jp}
+    for p in dict.fromkeys(paths):
+        confined(cfg, p)
+        dst = free_name(inbox(cfg), os.path.basename(p))
+        fid = _move(cfg, con, p, dst); moved.append({'id': fid, 'path': dst})
+    return {'ok': True, 'moved': moved}

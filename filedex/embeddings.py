@@ -8,26 +8,19 @@ files.emb_status: NULL = to do (once body or kw is non-empty) | done | error.
 When a body changes, embeddings are cleared (indexer.reset_embeddings) and rebuilt next run.
 
 image_input (cfg.embeddings.image_input):
-  When True and the embedding model accepts images, image files whose body is empty are
-  embedded by passing a base64 JPEG of their cached 320px thumbnail as an image_url input
-  instead of text. Requires an OpenAI-compatible /embeddings endpoint that accepts
-  {"input": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}]}.
-  Image files that also have text body (e.g. AI descriptions) still use text as usual so
-  their text and image semantics are combined via keywords appended to the text chunk.
+  When True and the embedding model accepts images, image files with a cached 320px
+  thumbnail get an additional image chunk alongside any text chunks (the closest chunk
+  wins at search time). Image chunks are sent via vLLM-compatible /embeddings `messages`
+  payloads: {"messages": [{"role": "user", "content": [{"type": "image_url", ...}]}]}.
 """
 import array, base64, math, os, sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from . import db, llm
 
 # Text-only queue: files with extracted body or keywords.
 TODO = ("FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.is_dir=0 AND f.emb_status IS NULL "
         "AND f.status IN ('done','manual') AND (fts.body!='' OR fts.kw!='')")
-
-# Image-input queue: image files with no text body AND no keywords yet.
-# Used when image_input is enabled; joined with TODO via UNION in todo()/run().
-_TODO_IMG = ("FROM files f JOIN fts ON fts.rowid=f.id WHERE f.trashed IS NULL AND f.is_dir=0 AND f.emb_status IS NULL "
-             "AND f.status IN ('done','manual') AND fts.body='' AND fts.kw='' "
-             "AND f.ext IN ('.jpg','.jpeg','.png','.webp','.gif','.bmp','.tif','.tiff','.heic','.heif','.avif')")
 
 
 # ---------------------------------------------------------------- config / check
@@ -232,15 +225,11 @@ def _image_input(b64):
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
 
-# ---------------------------------------------------------------- batch phase (sequential, low memory)
+# ---------------------------------------------------------------- batch phase (bounded concurrency, low memory)
 def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
-    """Embed files sequentially in small chunk batches, newest first. Never holds the DB write
-    lock while waiting on the model. Returns stats (+ 'left' to do).
-
-    When image_input is enabled (cfg.embeddings.image_input), image files with no extracted
-    text are embedded by passing their cached thumbnail as an image_url instead of text.
-    Files that have text body are always embedded as text (image semantics come via kw/body).
-    """
+    """Embed files in small chunk batches, newest first. Uses cfg.concurrency worker threads
+    for HTTP calls while a single writer (this thread) commits to SQLite. Never holds the DB
+    write lock while waiting on the model. Returns stats (+ 'left' to do)."""
     msg = check(cfg, force)
     if msg:
         return {"embeddings_skipped": msg} if force or opts(cfg).get("enabled") else {}
@@ -252,20 +241,23 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
     chunk_chars = max(100, int(e.get("chunk_chars") or 1500))
     max_chunks = max(1, int(e.get("max_chunks") or 3))
     batch_chunks = max(1, int(e.get("batch") or 8))
+    workers = max(1, int(cfg.get("concurrency") or 1))
     # Cap body bytes read from SQLite so giant files never enter Python.
     body_cap = chunk_chars * max_chunks + 512
     done = errors = processed = 0
     last_id = 9223372036854775807
     down = None
 
-    def flush_batch(items):
-        """items: [(row_dict, chunks)] where each chunk is either a str or an image_url dict."""
-        nonlocal done, errors, down
-        if not items:
-            return
+    def call_batch(items):
         inputs = [t for _, chunks in items for t in chunks]
         try:
-            vecs = llm.embed(s, inputs, dimensions=dim)
+            return items, llm.embed(s, inputs, dimensions=dim), None
+        except Exception as exc:
+            return items, None, f"{type(exc).__name__}: {exc}"[:500]
+
+    def apply_result(items, vecs, err):
+        nonlocal done, errors, down
+        if err is None:
             pos = 0
             for r, chunks in items:
                 blobs = [pack(v, dim) for v in vecs[pos:pos + len(chunks)]]
@@ -273,74 +265,102 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
                 save(con, r["id"], r["indexed_at"], blobs)
                 done += 1
                 if trace:
-                    img_note = " [image]" if chunks and not isinstance(chunks[0], str) else ""
+                    img_note = " [image]" if any(not isinstance(c, str) for c in chunks) else ""
                     trace(f"[embeddings] {r['path']} ({len(blobs)} chunk{img_note})")
             del vecs
             con.commit()
             return
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"[:500]
-            if llm.UNREACHABLE.search(err):
-                down = err
-                return
-            if len(items) == 1:
-                r = items[0][0]
-                save(con, r["id"], r["indexed_at"], err=err)
-                errors += 1
-                if trace:
-                    trace(f"[embeddings] {r['path']} ERROR {err}")
-                con.commit()
-                return
+        if llm.UNREACHABLE.search(err):
+            down = err
+            return
+        if len(items) == 1:
+            r = items[0][0]
+            save(con, r["id"], r["indexed_at"], err=err)
+            errors += 1
+            if trace:
+                trace(f"[embeddings] {r['path']} ERROR {err}")
+            con.commit()
+            return
         # Multi-file batch failed with a non-network error: isolate per file so good rows succeed.
         for one in items:
-            if stop and stop.is_set():
-                break
-            flush_batch([one])
-            if down:
-                break
-
-    todo_sql = _todo_sql(cfg)
-    batch, batch_len = [], 0
-    while not (stop and stop.is_set()) and not down:
-        page_lim = 16 if not limit else min(16, limit - processed)
-        if page_lim <= 0:
-            break
-        rows = con.execute(
-            f"SELECT f.id, f.path, f.name, f.ext, f.mtime, f.indexed_at, substr(fts.body,1,{body_cap}) AS body, fts.kw "
-            f"{todo_sql} AND f.id<? ORDER BY f.id DESC LIMIT ?", (last_id, page_lim)).fetchall()
-        if not rows:
-            break
-        for r in rows:
             if (stop and stop.is_set()) or down:
                 break
-            last_id = r["id"]
-            processed += 1
-            chunks = doc_chunks(r["name"], r["body"], r["kw"], cfg)
-            if use_img:
-                # Append image chunk alongside any text chunks so both text and
-                # visual semantics are stored; the closest chunk wins at search time.
-                b64 = _thumb_b64(cfg, r["id"], r["mtime"], r["ext"])
-                if b64:
-                    chunks = (chunks or []) + [_image_input(b64)]
-            if not chunks:
-                save(con, r["id"], r["indexed_at"], [])
-                done += 1
-                con.commit()
-                continue
-            if batch and batch_len + len(chunks) > batch_chunks:
-                flush_batch(batch)
-                batch, batch_len = [], 0
-                if down:
+            its, vs, er = call_batch([one])
+            apply_result(its, vs, er)
+
+    todo_sql = _todo_sql(cfg)
+
+    def iter_batches():
+        nonlocal last_id, processed, done
+        batch, batch_len = [], 0
+        while not (stop and stop.is_set()) and not down:
+            page_lim = 16 if not limit else min(16, limit - processed)
+            if page_lim <= 0:
+                break
+            rows = con.execute(
+                f"SELECT f.id, f.path, f.name, f.ext, f.mtime, f.indexed_at, substr(fts.body,1,{body_cap}) AS body, fts.kw "
+                f"{todo_sql} AND f.id<? ORDER BY f.id DESC LIMIT ?", (last_id, page_lim)).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                if (stop and stop.is_set()) or down:
                     break
-            batch.append((dict(r), chunks))
-            batch_len += len(chunks)
-            if batch_len >= batch_chunks:
-                flush_batch(batch)
-                batch, batch_len = [], 0
-                if down:
+                last_id = r["id"]
+                processed += 1
+                chunks = doc_chunks(r["name"], r["body"], r["kw"], cfg)
+                if use_img:
+                    # Append image chunk alongside any text chunks so both text and
+                    # visual semantics are stored; the closest chunk wins at search time.
+                    b64 = _thumb_b64(cfg, r["id"], r["mtime"], r["ext"])
+                    if b64:
+                        chunks = (chunks or []) + [_image_input(b64)]
+                if not chunks:
+                    save(con, r["id"], r["indexed_at"], [])
+                    done += 1
+                    con.commit()
+                    continue
+                if batch and batch_len + len(chunks) > batch_chunks:
+                    yield batch
+                    batch, batch_len = [], 0
+                    if down:
+                        return
+                batch.append((dict(r), chunks))
+                batch_len += len(chunks)
+                if batch_len >= batch_chunks:
+                    yield batch
+                    batch, batch_len = [], 0
+                    if down:
+                        return
+        if batch and not (stop and stop.is_set()) and not down:
+            yield batch
+
+    if workers == 1:
+        for b in iter_batches():
+            if (stop and stop.is_set()) or down:
+                break
+            apply_result(*call_batch(b))
+    else:
+        ex = ThreadPoolExecutor(workers)
+        try:
+            it = iter_batches()
+            inflight, exhausted = set(), False
+            while not (stop and stop.is_set()) and not down:
+                while not exhausted and len(inflight) < workers:
+                    try:
+                        b = next(it)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    inflight.add(ex.submit(call_batch, b))
+                if not inflight:
                     break
-    if batch and not (stop and stop.is_set()) and not down:
-        flush_batch(batch)
+                fin, inflight = wait(inflight, timeout=1, return_when=FIRST_COMPLETED)
+                for f in fin:
+                    apply_result(*f.result())
+                    if down:
+                        break
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
     con.commit()
     if log and (done or errors):
         log(f"embeddings: {done} done, {errors} errors")
@@ -351,9 +371,9 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
 
 
 # ---------------------------------------------------------------- search
-def rank(con, query, cfg, b, limit=50):
-    """Top `limit` (file_id, cosine_distance) matching structural filters `b` (built with text=False).
-    Streams distance calculation inside SQLite with a bounded top-N sorter (no GROUP BY temp B-tree)."""
+def rank(con, query, cfg, b, limit=50, on_stage=None):
+    """Top `limit` (file_id, cosine_distance, best_chunk) matching structural filters `b` (built
+    with text=False). Streams distance calculation inside SQLite with a bounded top-N sorter."""
     msg = check(cfg, force=True)
     if msg:
         raise ValueError(msg)
@@ -365,17 +385,24 @@ def rank(con, query, cfg, b, limit=50):
         raise ValueError(f"Embeddings were built for {stored}, config is {want} (re-embed required)")
     load_vec(con)
     dim = dim_of(cfg)
+    if on_stage:
+        on_stage("embed", "Encoding query with model")
     qvec = pack(llm.embed(settings(cfg), [query_text(query, cfg)], dimensions=dim)[0], dim)
+    if on_stage:
+        on_stage("vector", "Searching vector database")
     max_chunks = max(1, int(opts(cfg).get("max_chunks") or 3))
     scan_lim = max(1, int(limit)) * max_chunks
-    frm = b["frm"].replace("FROM files f", "FROM emb e JOIN files f ON f.id=e.file_id", 1)
+    # Without extra structural filters, CROSS JOIN forces SQLite to scan `emb` sequentially
+    # and probe `files` by PK (~10x faster than scanning `files` and doing random `emb` lookups).
+    join_kw = "CROSS JOIN" if len(b["where"]) <= 2 else "JOIN"
+    frm = b["frm"].replace("FROM files f", f"FROM emb e {join_kw} files f ON f.id=e.file_id", 1)
     w = " AND ".join(b["where"])
-    sql = f"SELECT e.file_id, vec_distance_cosine(e.v, ?) AS d {frm} {'WHERE ' + w if w else ''} ORDER BY d LIMIT ?"
+    sql = f"SELECT e.file_id, vec_distance_cosine(e.v, ?) AS d, e.chunk {frm} {'WHERE ' + w if w else ''} ORDER BY d LIMIT ?"
     out, seen = [], set()
-    for fid, dist in con.execute(sql, [qvec] + b["args"] + [scan_lim]):
+    for fid, dist, chunk in con.execute(sql, [qvec] + b["args"] + [scan_lim]):
         if fid not in seen:
             seen.add(fid)
-            out.append((fid, dist))
+            out.append((fid, dist, chunk))
             if len(out) >= limit:
                 break
     return out

@@ -13,7 +13,8 @@ _conv = threading.Lock()  # one officecli at a time: RAM is tight
 
 
 def _officecli():
-    return shutil.which("officecli") or shutil.which("officecli", path=os.path.expanduser("~/.local/bin:/usr/local/bin"))
+    extra = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"])
+    return shutil.which("officecli") or shutil.which("officecli", path=extra)
 
 
 def _send(req, data, ctype, name, inline=True, csp="sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'"):

@@ -54,10 +54,21 @@ class ApiTests(Base):
         self.assertEqual(self.call("GET", "/api/search?q=hello", auth=False)[0], 401)
         st, res = self.call("GET", "/api/v1/search?q=filedex&count=100")
         self.assertEqual((st, res["total"]), (200, 1))
+        self.assertIn("content", res["rows"][0]["match"]["reasons"])
         fid = res["rows"][0]["id"]
-        # tags
+        # tags (rolled-up counts + last_used in /api/tags)
         st, _ = self.call("POST", "/api/tags/add", {"ids": [fid], "tags": ["主题/API", "人物/测试"]})
         self.assertEqual(st, 200)
+        st, listing = self.call("GET", "/api/tags")
+        self.assertEqual(st, 200)
+        by_name = {t["name"]: t for t in listing}
+        self.assertEqual(by_name["主题"]["count"], 1)  # rolled-up parent count, not 0
+        self.assertGreater(by_name["主题/API"]["last_used"], 0)
+        # dashboard & extensions endpoints
+        st, exts = self.call("GET", "/api/extensions")
+        self.assertEqual((st, exts[0]["ext"], exts[0]["count"]), (200, ".txt", 1))
+        st, dash = self.call("GET", "/api/dashboard")
+        self.assertEqual((st, dash["files"], dash["tags"]["tagged"]), (200, 1, 1))
         st, tree = self.call("GET", "/api/tags/tree")
         self.assertEqual({c["name"]: c["count"] for c in tree["children"]}, {"主题": 1, "人物": 1})
         st, tree = self.call("GET", "/api/tags/tree?parent=" + urllib.parse.quote("主题"))

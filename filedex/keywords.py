@@ -6,7 +6,7 @@ files.kw_status: NULL = to do (once the body is non-empty) | done | error | manu
 (set by a user; never regenerated automatically). When a body changes, generated
 keywords are cleared (indexer.reset_keywords) and made again on the next run.
 """
-import json, re, time
+import json, re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from . import db, llm
@@ -167,7 +167,7 @@ def run(cfg, con, limit=None, stop=None, log=None, trace=None, force=False):
         return {"keywords_skipped": msg} if force or opts(cfg).get("enabled") else {}
     k = opts(cfg)
     s = settings(cfg)
-    workers = max(1, int(k.get("concurrency") or 2))
+    workers = max(1, int(cfg.get("concurrency") or 2))
     chars = int(k.get("body_chars") or 4000)
     done = errors = 0
     last_id = 9223372036854775807

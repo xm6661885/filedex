@@ -53,7 +53,17 @@ class FakeEmbedHandler(http.server.BaseHTTPRequestHandler):
             out = b'{"error":"unsupported parameter"}'
             self.send_response(400); self.send_header("Content-Length", str(len(out))); self.end_headers()
             self.wfile.write(out); return
-        texts = body.get("input") or []
+        if "messages" in body:
+            msgs = body.get("messages") or []
+            parts = [p for m in msgs for p in (m.get("content") or []) if isinstance(p, dict)]
+            tag = " ".join(
+                (p.get("image_url") or {}).get("url", "")[:48] if p.get("type") == "image_url" else str(p.get("text") or "")
+                for p in parts
+            )
+            texts = [tag]
+        else:
+            # Mirror real OpenAI/vLLM gateways: `input` only processes strings, ignoring non-str objects.
+            texts = [t for t in (body.get("input") or []) if isinstance(t, str)]
         if FakeEmbedHandler.fail_on and any(FakeEmbedHandler.fail_on in t for t in texts):
             out = b'{"error":"bad input"}'
             self.send_response(500); self.send_header("Content-Length", str(len(out))); self.end_headers()
@@ -199,6 +209,37 @@ class EmbeddingPipelineTests(Base):
         self.assertEqual(c.execute("SELECT count(*) FROM emb WHERE file_id=?", (fd,)).fetchone()[0], 0)
         c.close()
 
+    def test_image_input_uses_messages_alongside_batched_text(self):
+        from filedex import thumbs
+        p = write(os.path.join(self.lib, "Pictures", "cat.png"), b"\x89PNG\r\n\x1a\nfake")
+        self.cfg["embeddings"]["enabled"] = False
+        self.index()
+        c = self.con()
+        fid = self.fid(p)
+        row = c.execute("SELECT mtime FROM files WHERE id=?", (fid,)).fetchone()
+        # Simulate extracted text body + cached 320px thumbnail
+        c.execute("UPDATE files SET status='done', indexed_at=1 WHERE id=?", (fid,))
+        c.execute("UPDATE fts SET body='cute orange cat' WHERE rowid=?", (fid,))
+        c.commit()
+        _, tpath = thumbs.cache_path(self.cfg, fid, thumbs.GRID, row["mtime"])
+        os.makedirs(os.path.dirname(tpath), exist_ok=True)
+        with open(tpath, "wb") as f:
+            f.write(b"\xff\xd8\xff\xe0fakejpeg")
+
+        self.cfg["embeddings"]["image_input"] = True
+        FakeEmbedHandler.calls.clear()
+        res = embeddings.run(self.cfg, c, force=True)
+        self.assertEqual((res["embedded"], res["embed_errors"], res["left"]), (1, 0, 0))
+        self.assertEqual(c.execute("SELECT count(*) FROM emb WHERE file_id=?", (fid,)).fetchone()[0], 2)
+        # Expect one batched text call via `input` (str only) and one image call via `messages`.
+        self.assertEqual(len(FakeEmbedHandler.calls), 2)
+        text_call, img_call = FakeEmbedHandler.calls[0][1], FakeEmbedHandler.calls[1][1]
+        self.assertIn("input", text_call)
+        self.assertTrue(all(isinstance(x, str) for x in text_call["input"]))
+        self.assertIn("messages", img_call)
+        self.assertEqual(img_call["messages"][0]["content"][0]["type"], "image_url")
+        c.close()
+
     def test_unreachable_marks_nothing(self):
         write(os.path.join(self.lib, "Documents", "a.md"), "hello world")
         self.cfg["embeddings"]["enabled"] = False
@@ -232,7 +273,7 @@ class EmbeddingPipelineTests(Base):
         cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
         self.assertIn("emb_status", cols)
         self.assertIn("emb_error", cols)
-        self.assertEqual(db.get_meta(c, "schema_version"), "6")
+        self.assertEqual(db.get_meta(c, "schema_version"), str(db.SCHEMA_VERSION))
         self.assertEqual(embeddings.todo(c), 1)
         c.close()
 
@@ -339,9 +380,22 @@ class EmbeddingApiTests(test_api.ApiTests):
 
         st, res = self.call("GET", "/api/search?q=optics&mode=semantic&count=100")
         self.assertEqual((st, res["rows"][0]["id"]), (200, fa))
+        self.assertIn("semantic", res["rows"][0]["match"]["reasons"])
+        self.assertIsNotNone(res["rows"][0]["match"].get("sim"))
+        self.assertTrue(res["rows"][0].get("snip"))
 
         st, res = self.call("GET", "/api/search?q=optics&mode=hybrid&count=100")
         self.assertEqual((st, res["rows"][0]["id"]), (200, fa))
+
+        # streaming search emits stage events + final done payload
+        r, raw = self.call("GET", "/api/search?q=optics&mode=hybrid&count=100&stream=1", raw=True)
+        self.assertEqual(r.status, 200)
+        evs = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+        stages = [e["stage"] for e in evs if "stage" in e]
+        self.assertIn("embed", stages)
+        self.assertIn("vector", stages)
+        self.assertTrue(evs[-1]["done"])
+        self.assertEqual(evs[-1]["rows"][0]["id"], fa)
 
         # tag-limited token can use semantic search within scope, cannot trigger generate
         tok = tokens.create("lim", write=True, allow=["Science"])["token"]

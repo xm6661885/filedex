@@ -5,7 +5,7 @@ description: 本机文件索引搜索与标签库（类似 Spotlight + 标签虚
 
 # filedex
 
-`filedex` 查询本机预先建好的 SQLite 索引（由 systemd 用户服务 `filedex` 定时增量更新），速度比 find/grep 快得多。项目：`/home/xm666/filedex`，配置：`~/.config/filedex/config.json`。
+`filedex` 查询本机预先建好的 SQLite 索引（由 svc-panel 托管的 filedex 服务定时增量更新），速度比 find/grep 快得多。项目目录：install.sh 所在目录（见 `~/.local/bin/filedex` 包装脚本），配置与数据位于项目目录下的 `data/`（`data/config.json`）。
 
 文件库 `~/Storage` 按**类型平铺**（Pictures/Videos/Music/Documents/Software/Archives/Projects/Others，Projects 下每个项目保持整个文件夹）；人物、主题、来源、合集等分类全部是**层级标签**（如 `人物/永雏塔菲`、`来源/小红书`、`合集/广东城际开通`），不要按文件夹路径猜分类，用 `-t` 按标签找。设计说明见 `docs/LIBRARY.md`。
 
@@ -101,7 +101,7 @@ filedex show FILE --start 4000        # 内容分页（默认显示 4000 字符�
 - 手动更新：`filedex index`（若服务正在跑会提示；加 `--wait` 等待；结束时顺带生成缩略图，`--no-thumbs` 跳过）。服务会处理 Inbox 和后台批次，一般不必手动。
 - 缩略图：`filedex thumbs --status` 看待生成数，`filedex thumbs -n 200` 生成一批，`--force` 全部重做。服务在空闲时自动小批生成（`storage.auto_thumbs`）。
 - 手动编辑过的记录状态为 `manual`，扫描/提取不会覆盖（Web UI 的“立即索引”可恢复自动提取）。
-- 文件库命令：`filedex storage info|categories|inbox|check`；`storage organize ID... [-c 分类|--split]` 显式整理收件箱（split 把收件箱内相对目录变为手动标签）；`storage add FILE... [-t TAG] [--name N] [--move]` 把本地文件导入收件箱并打标签（脚本/自动任务用，等待运行中的索引任务最多 `--wait` 秒）；`storage rename ID NAME`、`trash ID...`、`restore ID...`；`storage rebalance [--apply]` 预览/执行扩展名归类。迁移导入保留 `filedex library plan|apply --spec FILE`、`journals`、`undo JOURNAL`。**移动/删除用户文件前先 plan 给用户确认。**
+- 文件库命令：`filedex storage info|categories|inbox|check`；`storage organize ID... [-c 分类|--split]` 显式整理收件箱（split 把收件箱内相对目录变为手动标签）；`storage add FILE... [-t TAG] [--name N] [--move]` 把本地文件导入收件箱并打标签（脚本/自动任务用，等待运行中的索引任务最多 `--wait` 秒）；`storage rename ID NAME`、`trash ID...`、`restore ID...`；`storage rebalance [--apply]` 预览/执行扩展名归类。迁移导入保留 `filedex library plan|apply --spec FILE`。**移动/删除用户文件前先 plan 给用户确认。**
 - 文件在库内移动/改名后，下次扫描会识别并保留标签和 AI 描述。
 - 模型服务统一在 `llm.providers`（`filedex llm ls` / `llm test`）。HTTP API 文档：`docs/API.md`（App 用 `filedex token create 名称` 生成 Bearer token）。
 - Web UI：https://filedex.xm728070.dpdns.org （密码在配置文件里，不要在聊天中输出 api_key）。

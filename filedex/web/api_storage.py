@@ -41,7 +41,7 @@ def inbox(req):
 
 @route('POST', '/api/inbox/organize')
 def organize(req):
-    out = _call(storage.organize, req.b('items', []), req.b('tags', []), write=True)
+    out = _call(storage.organize, req.b('items', []), req.b('tags', []), all=req.b('all') is True, write=True)
     S.wake.set()
     return out
 

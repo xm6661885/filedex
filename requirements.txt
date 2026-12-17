@@ -1,5 +1,5 @@
-Pillow==11.3.0
-pillow-heif==1.1.0
-mutagen==1.47.0
-pypdf==5.4.0
-sqlite-vec==0.1.9
+Pillow>=11.3.0
+pillow-heif>=1.1.0
+mutagen>=1.47.0
+pypdf>=5.4.0
+sqlite-vec>=0.1.9

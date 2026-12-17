@@ -57,7 +57,7 @@ Clients should check `api` (bumped on breaking changes) and `features`.
 * A **file row** (search results, listings):
 
 ```json
-{"id": 123, "path": "/home/xm666/Storage/Pictures/IMG_0049.JPG", "name": "IMG_0049.JPG",
+{"id": 123, "path": "/Users/xm666/Storage/Pictures/IMG_0049.JPG", "name": "IMG_0049.JPG",
  "ext": ".jpg", "size": 2345678, "mtime": 1790000000.0, "ctime": 1790000000.0, "is_dir": 0,
  "plugin": "image_llm", "status": "done", "origin": "/mnt/extdisk/Storage/Pictures/iCloud/IMG_0049.JPG",
  "category": "Pictures", "score": 0, "snip": "…[匹配]…",
@@ -101,8 +101,9 @@ Shared by `/api/search`, `/api/facets`, `/api/tags/tree`, rule `filters`, bulk t
 Params: filters + `mode` (`text` default · `semantic` · `hybrid`; empty `q` falls back to `text`),
 `sort` (`rank` · `mtime` · `mtime_asc` · `size` · `size_asc` · `name` ·
 `name_desc` · `path` · `ctime`), `limit` (≤500, default 50), `offset`, `count` (cap for the
-total; 0 = don't count), `tags=0` / `keywords=0` (omit tags / keywords for speed).
-Rows carry `tags` and `keywords` (list of strings).
+total; 0 = don't count), `tags=0` / `keywords=0` (omit tags / keywords for speed),
+`stream=1` (NDJSON progress events `{"stage","label"}` followed by `{"done":true,"rows":[…],"total":n}`).
+Rows carry `tags`, `keywords` (list of strings), and (when `q` is non-empty) `match` (`{"reasons":["name"|"path"|"content"|"keyword"|"semantic"|"visual"], "sim"?: 0..100}`).
 → `{"rows": [file row…], "total": n}` (`total` only when `count>0`).
 
 ### `GET /api/facets`
@@ -255,7 +256,7 @@ A rule = search + filters + tag templates. After every index run (and on save) i
 are recomputed: new matches gain them, files that stopped matching lose them.
 
 ```json
-{"name": "周杰伦", "query": "周杰伦", "filters": {"ext": ["m4a"], "under": ["/home/xm666/Storage/Music"]},
+{"name": "周杰伦", "query": "周杰伦", "filters": {"ext": ["m4a"], "under": ["/Users/xm666/Storage/Music"]},
  "tags": ["歌手/周杰伦"], "enabled": true}
 ```
 
@@ -314,7 +315,7 @@ ordered list. `old_name` is optional, used only for a rename and not persisted.
 Validation: nonempty names, no slash/leading dot/Inbox name, unique ignoring case;
 lowercase dot-prefixed unique extensions, exactly one default, dirs categories have
 no ext list. Optional `accept` (lowercase extensions, may repeat other categories' ones): held
-here when filed by hand, never routed here, not flagged/rebalanced. Creates missing folders, relocates renamed rows and journals moves,
+here when filed by hand, never routed here, not flagged/rebalanced. Creates missing folders and relocates renamed rows,
 refuses to remove categories containing files, saves config and reloads state.
 
 → `{"ok":true,"misplaced":0}` (full rebalance mismatch count).
@@ -344,21 +345,23 @@ to a dirs category or `split`). Project-marker detection is informational.
 ### `POST /api/inbox/organize`
 
 Body `{"items":[{"id":5,"category":"Pictures"},{"id":9,"category":"Projects"},
-{"id":10,"category":"split"}],"tags":["optional"]}`. File category may be omitted
+{"id":10,"category":"split"}],"tags":["optional"]}`, or `{"all":true}` to file every
+top-level Inbox item into its suggested category (folders go to the first dirs category,
+or `split` if none exists). File category may be omitted
 for its suggestion and may explicitly be any category regardless of extension.
 Folders require a dirs category or `split`; an extension category gives HTTP 400. Split flattens files by extension and adds their relative Inbox folder path as
 manual tags (`旅行/2026`), removes only empty directories. All moved files receive
 optional tags. Conflicts suffix names. Successful items continue alongside failures.
 
 → `{"ok":true,"moved":[{"id":5,"path":"/home/x/Storage/Pictures/a.jpg"}],
-"errors":[{"id":10,"error":"..."}],"journal":"/absolute/library-journal/name.jsonl"}`.
+"errors":[{"id":10,"error":"..."}]}`.
 
 ### `POST /api/rename`
 
 Body `{"id":5,"name":"new.jpg"}`. Names are single validated segments. Files in flat
 categories follow their new extension's category; files inside dirs-category folders
 stay in place. Folder renames require a top-level folder in Inbox or a dirs category.
-Collision → 409, no suffix. Moves are journaled.
+Collision → 409, no suffix.
 
 → `{"ok":true,"id":5,"path":"/home/x/Storage/Pictures/new.jpg","category":"Pictures"}`.
 
@@ -399,7 +402,7 @@ Kinds: `stray_root_file`, `nested_dir`, `wrong_category`, `unknown_top_dir`.
 Wrong-category hint is the suggested category; other hints describe moving to Inbox.
 
 POST body `{"paths":["/home/x/Storage/stray.txt"]}` moves paths in the current check
-report into Inbox, retaining folder contents and journaling every move.
+report into Inbox, retaining folder contents.
 → `{"ok":true,"moved":[{"id":5,"path":"/home/x/Storage/Inbox/stray.txt"}],
 "journal":"/absolute/library-journal/name.jsonl"}`.
 
@@ -407,7 +410,7 @@ report into Inbox, retaining folder contents and journaling every move.
 
 `/api/library`, `/api/library/plan`, `/api/library/apply`, `/api/library/undo`,
 `/api/roots`, `/api/clear`, `/api/reindex` return 404 (including `/api/v1` aliases).
-Migration imports remain available through CLI plan/apply/undo/journals only.
+Migration imports remain available through CLI plan/apply only.
 `POST /api/views/export {}` remains available to regenerate views.dir.
 
 ## SQL query
@@ -449,8 +452,9 @@ Both are read-only POSTs (allowed for read-only tokens) but not for tag-limited 
 - `POST /api/stop {"kind"?}` → `{"ok":true}`. `kind`: `extract` | `keywords` | `embeddings` | `thumbs`
   pauses that background work (kills its batch) until `/api/extract`,
   `/api/keywords/generate`, `/api/embeddings/generate` or `/api/thumbs`; no kind pauses all four and stops an
-  in-process job. Keyword and embedding batches run in their own slots, so `busy` never says keywords/embeddings;
-  see `keywords.running` / `embeddings.running`.
+  in-process job. All four background phases share one sequential scheduler slot (Extraction → Thumbnails → Keywords → Embeddings) so they never run concurrently; `busy` reflects the active phase (`index` | `thumbs` | `keywords` | `embeddings`).
+- `GET /api/dashboard` → overview stats (storage categories, top extensions, tag dimensions + recent tags, index/pipeline progress, recent files, monthly activity).
+- `GET /api/extensions` → `[{"ext", "count", "size"}]` for all live file extensions currently in the index.
 - `GET /api/log?since=seq` → `{"seq":1,"lines":[[1,1790000000.0,"message"]]}`.
 - `GET /api/errors` and `GET /api/skipped` retain shapes and exclude trash.
 - Session-only config, tokens and LLM-test routes retain their shapes:

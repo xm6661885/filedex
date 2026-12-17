@@ -40,19 +40,15 @@ def run_sql(req):
         raise ValueError("One statement at a time")
     limit = max(1, min(MAX_ROWS, int(req.b("limit") or 500)))
     flt = {k: v for k, v in util.search_filters(req.b("filters") or {}).items() if k not in ("field", "fold")}
-    args = []
-    if flt:
-        con = ro()
-        try:
-            b = db._build(con, "", include_dirs=True, **flt)
-        finally:
-            con.close()
-        sql = f"SELECT * FROM ({sql}) AS q WHERE q.id IN (SELECT f.id {b['frm']} WHERE {' AND '.join(b['where'])})"
-        args = b["args"]
     con = ro()
     t0 = time.monotonic()
     con.set_progress_handler(lambda: 1 if time.monotonic() - t0 > TIME_LIMIT else 0, 20000)
     try:
+        args = []
+        if flt:
+            b = db._build(con, "", include_dirs=True, **flt)
+            sql = f"SELECT * FROM ({sql}) AS q WHERE q.id IN (SELECT f.id {b['frm']} WHERE {' AND '.join(b['where'])})"
+            args = b["args"]
         con.execute("PRAGMA query_only=1")
         cur = con.execute(sql, args)
         cols = [d[0] for d in cur.description or []]

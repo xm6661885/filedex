@@ -25,10 +25,15 @@ def _audio_tags():
     return _tags
 
 
+def _bin(name):
+    extra = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"])
+    return shutil.which(name) or shutil.which(name, path=extra)
+
+
 def check(options):
     for exe in ("asr-cli", "ffmpeg"):
-        if not shutil.which(exe):
-            return f"{exe} not found in PATH"
+        if not _bin(exe):
+            return f"{exe} not found in PATH (~/.local/bin, /opt/homebrew/bin)"
     return None
 
 
@@ -40,7 +45,7 @@ def _duration(path):
     except Exception:
         pass
     try:  # formats mutagen can't read
-        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+        out = subprocess.run([_bin("ffprobe") or "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
                              capture_output=True, text=True, timeout=60).stdout.strip()
         return float(out) if out else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -62,7 +67,7 @@ def _stamp(sec):
 
 
 def _asr(seg, options):
-    cmd = ["asr-cli", seg, "--timeout", str(int(options.get("timeout") or 600))]
+    cmd = [_bin("asr-cli") or "asr-cli", seg, "--timeout", str(int(options.get("timeout") or 600))]
     if options.get("language"):
         cmd += ["-l", str(options["language"])]
     if options.get("prompt"):
@@ -80,7 +85,7 @@ def transcribe(path, length, options):
         seg = os.path.join(tmp, "seg.mp3")
         start = 0.0
         while start < length:
-            r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start), "-t", str(step), "-i", path,
+            r = subprocess.run([_bin("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start), "-t", str(step), "-i", path,
                                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", str(options.get("bitrate") or "32k"), seg],
                                capture_output=True, text=True, timeout=900)
             if r.returncode != 0:

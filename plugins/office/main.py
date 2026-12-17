@@ -8,13 +8,14 @@ TRAILER = re.compile(r"^\.\.\. \(showed .*$", re.M)
 
 def _bin(options):
     b = os.path.expanduser(options.get("bin") or "officecli")
-    # systemd user units don't have ~/.local/bin on PATH
-    return shutil.which(b) or shutil.which(b, path=os.path.expanduser("~/.local/bin:/usr/local/bin"))
+    # launchd/svc-panel services only get a minimal PATH (no ~/.local/bin, no Homebrew)
+    extra = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"])
+    return shutil.which(b) or shutil.which(b, path=extra)
 
 
 def check(options):
     if not _bin(options):
-        return f"{options.get('bin') or 'officecli'} not found (PATH, ~/.local/bin); set plugin option bin to the full path"
+        return f"{options.get('bin') or 'officecli'} not found (PATH, ~/.local/bin, /opt/homebrew/bin); set plugin option bin to the full path"
 
 
 def extract(path, options):

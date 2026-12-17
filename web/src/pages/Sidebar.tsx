@@ -34,6 +34,10 @@ export function Sidebar() {
   useEffect(() => { document.documentElement.style.setProperty('--side-w', w + 'px') }, [w])
   const cat = r.view === 'files' ? p.get('cat') || '' : null
   const plain = r.view === 'files' && !p.getAll('tag').length && !p.get('direct') && !p.get('untagged') && !p.get('q')
+  const inOtherCat = plain && cat !== 'Inbox' && cat !== TRASH
+  const [catsOpen, setCatsOpen] = useState(() => localStorage.getItem('fdx_side_cats') === '1' || inOtherCat)
+  useEffect(() => { if (inOtherCat && !catsOpen) setCatsOpen(true) }, [inOtherCat])
+  const toggleCats = () => { const n = !catsOpen; setCatsOpen(n); localStorage.setItem('fdx_side_cats', n ? '1' : '0') }
   const item = (to: string, Icon: any, name: string, count: any, cur: boolean, badge = false) => (
     <a class="nav-it" href={to} aria-current={cur ? 'page' : undefined}>
       <Icon size={17} /><span class="nm">{name}</span>{count != null && count !== '' && <span class={badge ? 'badge' : 'ct'}>{count}</span>}
@@ -51,14 +55,25 @@ export function Sidebar() {
       <div class="side-scroll">
         <div class="side-sec">
           {item(href('search'), Ic.ISearch, 'Search', null, r.view === 'search')}
+          {item(href('dashboard'), Ic.IDashboard, 'Dashboard', null, r.view === 'dashboard')}
         </div>
         <div class="side-sec">
           <div class="side-h">Storage</div>
-          {item(href('files'), Ic.IStorage, 'All files', total, plain && cat === '')}
           {item(href('files', { cat: 'Inbox' }), Ic.IInbox, 'Inbox', s?.inbox.files || (s ? 0 : null), plain && cat === 'Inbox', !!s?.inbox.files)}
-          {s?.categories.map((c) => item(href('files', { cat: c.name }), CAT_ICON[c.name] || (c.dirs ? Ic.IPackage : Ic.IFolder), c.name,
-            c.dirs ? c.folders : c.files, plain && cat === c.name))}
           {item(href('files', { cat: TRASH }), Ic.ITrash, 'Trash', s?.trash.files || null, cat === TRASH)}
+          <button type="button" class="nav-it hid-tog" aria-expanded={catsOpen} onClick={toggleCats}>
+            {catsOpen ? <Ic.IChevD size={14} /> : <Ic.IChevR size={14} />}
+            <Ic.IFolder size={15} />
+            <span class="nm">Categories</span>
+            {total != null && <span class="ct">{total}</span>}
+          </button>
+          {catsOpen && (
+            <div class="side-cats">
+              {item(href('files'), Ic.IStorage, 'All files', total, plain && cat === '')}
+              {s?.categories.map((c) => item(href('files', { cat: c.name }), CAT_ICON[c.name] || (c.dirs ? Ic.IPackage : Ic.IFolder), c.name,
+                c.dirs ? c.folders : c.files, plain && cat === c.name))}
+            </div>
+          )}
         </div>
         <TagSection />
       </div>

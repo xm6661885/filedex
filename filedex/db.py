@@ -11,9 +11,9 @@ tag_suggestions : LLM-proposed tags waiting for review
 Trigram tokenization gives substring matching for any language (incl. CJK);
 queries shorter than 3 chars fall back to LIKE so nothing is silently missed.
 """
-import os, sqlite3, time
+import os, sqlite3
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS file_tags(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_ft_tag ON file_tags(tag_id, file_id);
 CREATE INDEX IF NOT EXISTS idx_ft_source ON file_tags(source);
+CREATE INDEX IF NOT EXISTS idx_ft_created ON file_tags(created DESC);
 CREATE TABLE IF NOT EXISTS rules(
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -122,8 +123,27 @@ def _migrate(con):
         con.execute("ALTER TABLE fts_new RENAME TO fts")
     con.execute("CREATE INDEX IF NOT EXISTS idx_files_trashed ON files(trashed)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_files_origin ON files(origin)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_files_live_status ON files(trashed, is_dir, status)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_files_live_ext ON files(trashed, is_dir, ext)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_files_live_dir ON files(trashed, is_dir, dir)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_ft_created ON file_tags(created DESC)")
     set_meta(con, "schema_version", SCHEMA_VERSION)
     con.commit()
+    try:
+        con.execute("PRAGMA optimize")
+    except sqlite3.Error:
+        pass
+
+
+_INIT_KEYS = set()  # (abspath, dev, ino) of DBs already initialized/migrated in this process
+
+
+def _db_key(path):
+    try:
+        st = os.stat(path)
+        return (os.path.abspath(path), st.st_dev, st.st_ino)
+    except OSError:
+        return None
 
 
 def connect(path, readonly=False):
@@ -140,8 +160,13 @@ def connect(path, readonly=False):
     if not readonly:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
-        con.executescript(SCHEMA)
-        _migrate(con)
+        key = _db_key(path)
+        if key not in _INIT_KEYS:
+            con.executescript(SCHEMA)
+            _migrate(con)
+            key = _db_key(path)
+            if key:
+                _INIT_KEYS.add(key)
     return con
 
 
@@ -155,6 +180,9 @@ def init(path):
             finally:
                 con.close()
             if r and r[0] == str(SCHEMA_VERSION):
+                key = _db_key(path)
+                if key:
+                    _INIT_KEYS.add(key)
                 return
         except sqlite3.Error:
             pass
@@ -209,11 +237,6 @@ def parse_query(query):
 def parse_terms(query):
     """Positive literal terms (for snippets/highlighting)."""
     return [x for neg, alts in parse_query(query) if not neg for x in alts]
-
-
-def _fts_query(terms):
-    # quote each term -> phrase; AND them together. Trigram matches substrings.
-    return " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
 
 
 def _esc(t):
@@ -505,27 +528,38 @@ def _fetch_by_ids(con, ids, order=None, limit=None, offset=0):
 
 
 def _search_semantic(con, query, *, mode, limit, offset, snippet_len, sort, count_cap,
-                     with_tags, with_keywords, cfg, **flt):
+                     with_tags, with_keywords, cfg, on_stage=None, **flt):
     from . import config, embeddings
     cfg = cfg or config.load()
     order = SORTS[sort]
     cand = max(limit + offset, 50)
     cand = min(cand, 200 if limit + offset <= 200 else 500)
     b_sem = _build(con, query, text=False, **flt)
+    terms = parse_terms(query)
     if mode == "semantic":
-        ranked = embeddings.rank(con, query, cfg, b_sem, limit=cand)
-        scores = dict(ranked)
+        ranked = embeddings.rank(con, query, cfg, b_sem, limit=cand, on_stage=on_stage)
+        scores = {fid: dist for fid, dist, _ in ranked}
+        sem_info = {fid: (dist, ch) for fid, dist, ch in ranked}
         snips = {}
-        all_ids = [fid for fid, _ in ranked]
+        text_matches = {}
+        all_ids = [fid for fid, _, _ in ranked]
     else:
+        if on_stage:
+            on_stage("text", "Searching text index")
         text_rows = search(con, query, limit=cand, offset=0, snippet_len=snippet_len, sort="rank",
                            count_cap=0, with_tags=False, with_keywords=False, mode="text", **flt)
-        sem_ranked = embeddings.rank(con, query, cfg, b_sem, limit=cand)
+        sem_ranked = embeddings.rank(con, query, cfg, b_sem, limit=cand, on_stage=on_stage)
+        if on_stage:
+            on_stage("merge", "Combining text & semantic results")
         k_rrf = max(1, int(embeddings.opts(cfg).get("hybrid_k") or 60))
-        fused = _rrf([[r["id"] for r in text_rows], [fid for fid, _ in sem_ranked]], k=k_rrf)
+        fused = _rrf([[r["id"] for r in text_rows], [fid for fid, _, _ in sem_ranked]], k=k_rrf)
         scores = dict(fused)
+        sem_info = {fid: (dist, ch) for fid, dist, ch in sem_ranked}
         snips = {r["id"]: r.get("snip") for r in text_rows if r.get("snip")}
+        text_matches = {r["id"]: r.get("match") for r in text_rows if r.get("match")}
         all_ids = [fid for fid, _ in fused]
+    if on_stage and mode == "semantic":
+        on_stage("fetch", "Preparing matched results")
     if limit <= 0:
         out = []
     elif order:
@@ -535,6 +569,10 @@ def _search_semantic(con, query, *, mode, limit, offset, snippet_len, sort, coun
     for r in out:
         r["score"] = scores.get(r["id"], 0)
         r["snip"] = snips.get(r["id"])
+        if r["id"] in text_matches:
+            r["match"] = text_matches[r["id"]]
+    _fill_snips_and_matches(con, out, terms, snippet_len, field=flt.get("field", "all"),
+                            sem_info=sem_info, cfg=cfg)
     _attach_meta(con, out, with_tags, with_keywords)
     if count_cap:
         return out, min(len(all_ids), count_cap)
@@ -542,7 +580,7 @@ def _search_semantic(con, query, *, mode, limit, offset, snippet_len, sort, coun
 
 
 def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", count_cap=0,
-           with_tags=False, with_keywords=False, mode="text", cfg=None, **flt):
+           with_tags=False, with_keywords=False, mode="text", cfg=None, on_stage=None, **flt):
     """Return list of dict rows. field: all|name|path|content|fast|keywords (fast = name+path
     only; content = body + keywords; all = everything). mode: text|semantic|hybrid.
     Query syntax: terms ANDed, `-term` excludes, `a|b` either, "quoted" literal.
@@ -552,7 +590,7 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
     if mode != "text" and (query or "").strip():
         return _search_semantic(con, query, mode=mode, limit=limit, offset=offset, snippet_len=snippet_len,
                                 sort=sort, count_cap=count_cap, with_tags=with_tags,
-                                with_keywords=with_keywords, cfg=cfg, **flt)
+                                with_keywords=with_keywords, cfg=cfg, on_stage=on_stage, **flt)
     field = flt.get("field", "all")
     b = _build(con, query, **flt)
     w = " AND ".join(b["where"])
@@ -575,11 +613,14 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
                f"ORDER BY {order or 'score, f.mtime DESC'} LIMIT ? OFFSET ?")
         rows = con.execute(sql, sa + b["args"] + [limit, offset]).fetchall()
     out = [dict(r) for r in rows]
-    if field != "fast" and terms:
-        _fill_snips(con, out, terms, snippet_len)
+    if terms:
+        _fill_snips_and_matches(con, out, terms, snippet_len, field=field)
     _attach_meta(con, out, with_tags, with_keywords)
     if count_cap:
-        total = con.execute(f"SELECT count(*) FROM (SELECT 1 {wsql} LIMIT ?)", b["args"] + [count_cap]).fetchone()[0]
+        if len(out) < limit and (offset == 0 or out):
+            total = min(offset + len(out), count_cap)
+        else:
+            total = con.execute(f"SELECT count(*) FROM (SELECT 1 {wsql} LIMIT ?)", b["args"] + [count_cap]).fetchone()[0]
         return out, total
     return out
 
@@ -631,57 +672,140 @@ def facets(con, query="", *, by="ext", limit=30, depth=None, **flt):
             for r in con.execute(sql, kargs + b["args"] + [limit])]
 
 
-def _fill_snips(con, rows, terms, snippet_len):
-    """Rows without a highlighted body snippet (short terms, or hit only in name/path):
-    build one in Python around the first body occurrence of any term."""
-    low = [t.lower() for t in terms]
-    for r in rows:
-        if r.get("snip") and "[" in r["snip"]:
-            continue
-        r["snip"] = None
-        b = con.execute("SELECT body FROM fts WHERE rowid=?", (r["id"],)).fetchone()
-        body = (b[0] if b else "") or ""
-        lb = body.lower()
-        hits = [(lb.find(t), t) for t in low]
-        hits = [h for h in hits if h[0] >= 0]
-        if not hits:
-            continue
+def _highlight_text(text, low_terms, max_window=None):
+    """Wrap all occurrences of `low_terms` in `text` with `[` `]`. If `max_window` is set,
+    slice around the first match (returns None if no term occurs)."""
+    if not text:
+        return None
+    lt = text.lower()
+    hits = [(lt.find(t), t) for t in low_terms if t]
+    hits = [h for h in hits if h[0] >= 0]
+    if not hits:
+        return None
+    if max_window is not None:
         i, t = min(hits)
-        w = snippet_len * 2
-        a, z = max(0, i - w), min(len(body), i + len(t) + w)
-        seg = body[a:z]
-        ls, spans = seg.lower(), []
-        for t in low:
-            j = ls.find(t)
-            while j >= 0:
-                spans.append((j, j + len(t))); j = ls.find(t, j + len(t))
-        spans.sort(); merged = []
-        for x, y in spans:
-            if merged and x <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], y)
+        a, z = max(0, i - max_window), min(len(text), i + len(t) + max_window)
+        seg = text[a:z]
+    else:
+        a, z, seg = 0, len(text), text
+    ls, spans = seg.lower(), []
+    for t in low_terms:
+        if not t:
+            continue
+        j = ls.find(t)
+        while j >= 0:
+            spans.append((j, j + len(t)))
+            j = ls.find(t, j + len(t))
+    spans.sort()
+    merged = []
+    for x, y in spans:
+        if merged and x <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], y)
+        else:
+            merged.append([x, y])
+    res, k = [], 0
+    for x, y in merged:
+        res += [seg[k:x], "[", seg[x:y], "]"]
+        k = y
+    res.append(seg[k:])
+    return ("…" if a else "") + "".join(res) + ("…" if z < len(text) else "")
+
+
+def _fill_snips_and_matches(con, rows, terms, snippet_len, *, field="all", sem_info=None, cfg=None):
+    """Attach `match` (why each row matched) and highlighted `snip` in one batched FTS fetch."""
+    if not rows:
+        return
+    low = [t.lower() for t in terms if t]
+    cols = set(_COLS.get(field, _COLS["all"]))
+    need_fts = field != "fast" or bool(sem_info)
+    fts_rows = {}
+    if need_fts:
+        ids = [r["id"] for r in rows]
+        # Read capped prefix in one batch so 5 MB files don't stall Python on Atom CPU.
+        for i in range(0, len(ids), 500):
+            for rid, body, blen, kw in con.execute(
+                f"SELECT rowid, substr(body, 1, 200000), length(body), kw FROM fts WHERE rowid IN ({_ids(ids[i:i + 500])})"
+            ):
+                fts_rows[rid] = (body or "", blen or 0, kw or "")
+    emb_mod = None
+    if sem_info:
+        from . import embeddings as emb_mod
+    win = max(48, int(snippet_len) * 3)
+    for r in rows:
+        fid = r["id"]
+        prev = r.get("match") or {}
+        reasons = list(prev.get("reasons") or [])
+        add_reason = lambda x: reasons.append(x) if x not in reasons else None
+        body, blen, kw = fts_rows.get(fid, ("", 0, ""))
+        has_fts_snip = bool(r.get("snip") and "[" in r["snip"])
+        if low:
+            name_l = (r.get("name") or "").lower()
+            path_l = (r.get("path") or "").lower()
+            if "name" in cols and any(t in name_l for t in low):
+                add_reason("name")
+            elif "path" in cols and any(t in path_l for t in low):
+                add_reason("path")
+            if "kw" in cols and kw:
+                kw_lines = [k for k in kw.split("\n") if k]
+                hit_kws = [k for k in kw_lines if any(t in k.lower() for t in low)]
+                if hit_kws:
+                    add_reason("keyword")
+                    if not has_fts_snip:
+                        r["_kw_snip"] = "Keywords: " + ", ".join(_highlight_text(k, low) or k for k in hit_kws[:6])
+            if "body" in cols:
+                if has_fts_snip:
+                    add_reason("content")
+                elif body:
+                    seg = _highlight_text(body, low, max_window=win)
+                    if seg is None and blen > 200000:
+                        full = con.execute("SELECT body FROM fts WHERE rowid=?", (fid,)).fetchone()
+                        if full and full[0]:
+                            seg = _highlight_text(full[0], low, max_window=win)
+                    if seg:
+                        r["snip"] = seg
+                        has_fts_snip = True
+                        add_reason("content")
+            if not has_fts_snip:
+                r["snip"] = r.pop("_kw_snip", None)
             else:
-                merged.append([x, y])
-        res, k = [], 0
-        for x, y in merged:
-            res += [seg[k:x], "[", seg[x:y], "]"]; k = y
-        res.append(seg[k:])
-        r["snip"] = ("…" if a else "") + "".join(res) + ("…" if z < len(body) else "")
+                r.pop("_kw_snip", None)
+        sim = prev.get("sim")
+        if sem_info and fid in sem_info:
+            dist, ch_idx = sem_info[fid]
+            sim = max(0, min(100, round((1.0 - float(dist)) * 100)))
+            text_chunks = emb_mod.doc_chunks(r.get("name") or "", body, kw, cfg) if cfg else []
+            if ch_idx >= len(text_chunks) and (not text_chunks or emb_mod.image_input_enabled(cfg)):
+                add_reason("visual")
+            else:
+                add_reason("semantic")
+            if not r.get("snip"):
+                # Pick an excerpt from the winning chunk (strip repeated filename header line).
+                piece = text_chunks[ch_idx] if 0 <= ch_idx < len(text_chunks) else (body or kw)
+                if piece and r.get("name") and piece.startswith(r["name"] + "\n"):
+                    piece = piece[len(r["name"]) + 1:]
+                piece = " ".join((piece or "").split())
+                if piece:
+                    hl_piece = _highlight_text(piece, low, max_window=win) if low else None
+                    r["snip"] = hl_piece or (piece[:220] + ("…" if len(piece) > 220 else ""))
+        match_obj = {"reasons": reasons}
+        if sim is not None:
+            match_obj["sim"] = sim
+        r["match"] = match_obj
 
 
 def stats(con):
     r = {}
-    r["files"] = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND is_dir=0").fetchone()[0]
-    r["dirs"] = con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND is_dir=1").fetchone()[0]
+    files_n, dirs_n, total_sz = con.execute(
+        "SELECT coalesce(sum(is_dir=0),0), coalesce(sum(is_dir=1),0), coalesce(sum(CASE WHEN is_dir=0 THEN size ELSE 0 END),0) "
+        "FROM files WHERE trashed IS NULL").fetchone()
+    r["files"] = files_n
+    r["dirs"] = dirs_n
+    r["total_size"] = total_sz
     r["by_status"] = {k: v for k, v in con.execute(
         "SELECT status, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY status")}
     r["by_plugin"] = {(k or "-"): v for k, v in con.execute(
         "SELECT plugin, count(*) FROM files WHERE trashed IS NULL AND is_dir=0 GROUP BY plugin ORDER BY 2 DESC")}
     r["manual"] = r["by_status"].get("manual", 0)
-    r["total_size"] = con.execute("SELECT coalesce(sum(size),0) FROM files WHERE trashed IS NULL AND is_dir=0").fetchone()[0]
     for k in ("last_scan_start", "last_scan_end", "last_scan_summary", "scan_state"):
         r[k] = get_meta(con, k)
     return r
-
-
-def now():
-    return time.time()

@@ -61,118 +61,65 @@ class State:
         self.extract_requested = False  # manual Resume: run batches even with auto_extract off
         self.sync_requested = False
         self.thumbs_paused = False
+        self.thumbs_requested = False   # Generate now: run batches even with auto_thumbs off
         self.keywords_paused = False
         self.keywords_requested = False  # Generate now: run batches even with keywords.enabled off
-        self.kw_proc = None             # keyword batch child (own slot, see keyword_loop)
-        self.kw_wake = threading.Event()
         self.embeddings_paused = False
         self.embeddings_requested = False  # Generate now: run batches even with embeddings.enabled off
-        self.emb_proc = None               # embedding batch child (own slot, see embed_loop)
-        self.emb_wake = threading.Event()
+        self.phase_backoff = {}         # kind -> retry-after timestamp (unreachable / stuck)
         self.proc_kind = "index"
-        self.proc_auto = False          # self.proc is background filler (auto extraction / thumbs)
+        self.proc_auto = False          # self.proc is background filler (yields on user writes/jobs)
         self.active_at = 0.0            # last user write request; background work waits IDLE_SECONDS
         self.yielding = False
 
-    def rw_con(self):
-        return db.connect(self.cfg["db_path"])
-
-    def run_thumbs(self):
-        """One bounded thumbnail batch in a child process (PIL/ffmpeg memory goes away with it)."""
-        cmd = [sys.executable, "-m", "filedex.cli", "thumbs", "-v", "--limit", str(max(1, int(self.cfg["storage"]["thumb_batch"])))]
-        self.stopping = False
-        self.proc_kind = "thumbs"
-        self.proc_auto = True
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     text=True, bufsize=1, start_new_session=True, cwd=REPO)
-        last = ""
-        for line in self.proc.stdout:
-            line = line.rstrip("\n"); last = line
-            if line.startswith("[thumb]"):
-                self.say(line)
-        self.proc.wait(); self.proc.stdout.close(); self.proc = None
-        try:
-            return json.loads(last)
-        except ValueError:
-            return None
-
-    def _run_phase(self, proc_attr, cmd):
-        """Run one bounded model-phase batch in its own child process slot (lightweight,
-        runs alongside extraction/thumbnails and frees memory on exit)."""
+    def _run_phase(self, kind, cmd, *, auto=True, log_prefix=None):
+        """Run one bounded background phase batch in self.proc (only one child at a time)."""
+        self.stopping = self.yielding = False
+        self.proc_kind = kind
+        self.proc_auto = auto
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                              text=True, bufsize=1, start_new_session=True, cwd=REPO)
-        setattr(self, proc_attr, p)
+        self.proc = p
         last = ""
         for line in p.stdout:
             line = line.rstrip("\n"); last = line
-            if not line.startswith("{"):
+            if log_prefix:
+                if line.startswith(log_prefix):
+                    self.say(line)
+            elif not line.startswith("{"):
                 self.say(line)
-        p.wait(); p.stdout.close(); setattr(self, proc_attr, None)
+        p.wait(); p.stdout.close(); self.proc = None
+        if self.yielding and not self.stopping:
+            self.yielding = False
+            self.say(f"— {kind}: paused while you work; resumes when idle —")
+            return None
         try:
             return json.loads(last)
         except ValueError:
             return None
 
+    def run_thumbs(self):
+        """One bounded thumbnail batch in a child process (PIL/ffmpeg memory goes away with it)."""
+        n = max(1, int(self.cfg["storage"]["thumb_batch"]))
+        return self._run_phase("thumbs", [sys.executable, "-m", "filedex.cli", "thumbs", "-v", "--limit", str(n)], log_prefix="[thumb]")
+
     def run_keywords(self):
         n = max(1, int((self.cfg.get("keywords") or {}).get("batch") or 20))
-        return self._run_phase("kw_proc", [sys.executable, "-m", "filedex.cli", "keywords", "run", "-v", "--force", "--limit", str(n)])
+        return self._run_phase("keywords", [sys.executable, "-m", "filedex.cli", "keywords", "run", "-v", "--force", "--limit", str(n)])
 
     def run_embeddings(self):
         n = max(1, int((self.cfg.get("embeddings") or {}).get("batch") or 8))
-        return self._run_phase("emb_proc", [sys.executable, "-m", "filedex.cli", "embed", "run", "-v", "--force", "--limit", str(n)])
+        return self._run_phase("embeddings", [sys.executable, "-m", "filedex.cli", "embed", "run", "-v", "--force", "--limit", str(n)])
 
     @property
     def keywords_running(self):
-        p = self.kw_proc
-        return p is not None and p.poll() is None
+        p = self.proc
+        return p is not None and p.poll() is None and self.proc_kind == "keywords"
 
     @property
     def embeddings_running(self):
-        p = self.emb_proc
-        return p is not None and p.poll() is None
-
-    def _phase_loop(self, kind, wake, run_fn, count_key, err_key):
-        """Shared background loop for optional model phases (keywords, embeddings).
-        Imports the phase module lazily so disabled phases add zero startup memory."""
-        paused_k, req_k = f"{kind}_paused", f"{kind}_requested"
-        while True:
-            wake.clear()
-            cfg = self.cfg
-            more = False
-            try:
-                if ((cfg.get(kind) or {}).get("enabled") or getattr(self, req_k)) and not getattr(self, paused_k) \
-                        and self.idle():
-                    mod = __import__(f"filedex.{kind}", fromlist=[kind])
-                    con = db.connect(cfg["db_path"], readonly=True)
-                    try:
-                        todo = mod.todo(con)
-                    finally:
-                        con.close()
-                    if not todo:
-                        setattr(self, req_k, False)
-                    else:
-                        r = run_fn() or {}
-                        if r.get(f"{kind}_skipped"):
-                            setattr(self, req_k, False)
-                            self.say(f"{kind}: " + r[f"{kind}_skipped"])
-                        elif r.get(f"{kind}_unreachable"):  # back off; next tick tries again
-                            self.say(f"{kind}: model unreachable, retrying later: " + r[f"{kind}_unreachable"])
-                        elif not r.get("left"):
-                            setattr(self, req_k, False)
-                        else:  # keep going while batches make progress
-                            more = bool(r.get(count_key, 0) + r.get(err_key, 0)) and not getattr(self, paused_k)
-            except Exception as e:
-                self.say(f"{kind}: {type(e).__name__}: {e}")
-            if not more:
-                wake.wait(min(60, max(5, float(cfg["storage"]["inbox_poll_seconds"]))))
-
-    def keyword_loop(self):
-        """Background keyword batches: automatic when keywords.enabled, or after Generate now."""
-        self._phase_loop("keywords", self.kw_wake, self.run_keywords, "keywords", "keyword_errors")
-
-    def embed_loop(self):
-        """Background embedding batches: automatic when embeddings.enabled, or after Generate now."""
-        self._phase_loop("embeddings", self.emb_wake, self.run_embeddings, "embedded", "embed_errors")
+        p = self.proc
+        return p is not None and p.poll() is None and self.proc_kind == "embeddings"
 
     def say(self, m):
         print(m, flush=True)
@@ -202,20 +149,11 @@ class State:
     def idle(self):
         return time.time() - self.active_at >= IDLE_SECONDS
 
-    def touch(self):
-        """A user write request: kill background filler (auto extraction, thumbnails, keywords,
-        embeddings) so it can't hold the database; the scheduler resumes once the user is idle."""
-        self.active_at = time.time()
-        for label, attr in (("keywords", "kw_proc"), ("embeddings", "emb_proc")):
-            cp = getattr(self, attr)
-            if cp is not None and cp.poll() is None:
-                self.say(f"— {label}: paused while you work —")
-                try:
-                    os.killpg(cp.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+    def yield_bg(self, kinds=None):
+        """Kill running background filler (auto extraction / thumbs / keywords / embeddings) so
+        a user write, job, sync, or higher-priority phase can run immediately."""
         p = self.proc
-        if self.proc_auto and p is not None and p.poll() is None:
+        if self.proc_auto and p is not None and p.poll() is None and (kinds is None or self.proc_kind in kinds):
             self.yielding = True
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -226,23 +164,16 @@ class State:
                     break
                 time.sleep(0.1)
 
-    def yield_thumbs(self):
-        """Thumbnail batches are background filler: kill one so a user action can start."""
-        p = self.proc
-        if self.proc_kind == "thumbs" and p is not None and p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            for _ in range(50):
-                if self.proc is None:
-                    break
-                time.sleep(0.1)
+    def touch(self):
+        """A user write request: kill background filler so it can't hold the database;
+        the scheduler resumes once the user is idle."""
+        self.active_at = time.time()
+        self.yield_bg()
 
     def start_job(self, kind, fn, *, needs_lock=True):
         """Run fn(stop_event, log) in a thread; result/exception kept in self.job."""
         from ..util import acquire_lock
-        self.yield_thumbs()
+        self.yield_bg()
         if self.busy():
             raise HttpError(409, f"Another job is running ({self.busy()})")
         fd = acquire_lock(self.cfg) if needs_lock else None
@@ -295,8 +226,6 @@ class State:
         rc = self.proc.wait()
         self.proc.stdout.close()
         self.proc = None
-        self.kw_wake.set()  # fresh bodies may need keywords
-        self.emb_wake.set()  # fresh bodies may need embeddings
         if self.yielding and not self.stopping:
             self.yielding = False
             self.say("— extraction paused while you work; resumes when idle —")
@@ -328,19 +257,10 @@ class State:
             self.embeddings_requested = False
         if kind in (None, "thumbs"):
             self.thumbs_paused = True
-        if kind in (None, "keywords") and self.keywords_running:
-            try:
-                os.killpg(self.kw_proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, AttributeError):
-                pass
-        if kind in (None, "embeddings") and self.embeddings_running:
-            try:
-                os.killpg(self.emb_proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, AttributeError):
-                pass
-        own = {"extract": "index", "thumbs": "thumbs"}.get(kind)
+            self.thumbs_requested = False
+        own = {"extract": "index", "thumbs": "thumbs", "keywords": "keywords", "embeddings": "embeddings"}.get(kind)
         p = self.proc
-        if kind not in ("keywords", "embeddings") and p and p.poll() is None and (own is None or self.proc_kind == own):
+        if p and p.poll() is None and (own is None or self.proc_kind == own):
             self.stopping = True
             try:
                 os.killpg(p.pid, signal.SIGKILL)  # whole group: plugin subprocesses too
@@ -348,10 +268,12 @@ class State:
                 pass
         if kind is None and self.job and self.job["thread"].is_alive():
             self.job["stop"].set()
+        if kind is not None:
+            self.wake.set()  # let the next eligible phase run once this one pauses
 
     def request_sync(self):
         from ..util import acquire_lock
-        self.yield_thumbs()
+        self.yield_bg()
         with self.lock:
             if self.running or self.sync_requested:
                 raise HttpError(409, "Another job is running")
@@ -367,20 +289,79 @@ class State:
         """Files the extraction child can still make progress on."""
         return con.execute("SELECT count(*) FROM files WHERE trashed IS NULL AND status='pending' AND is_dir=0").fetchone()[0]
 
+    def _run_bg_phase(self, kind, todo_fn, run_fn, count_key, err_key):
+        """Run one batch of a lower-priority phase (thumbs / keywords / embeddings) if enabled
+        or requested, not paused, and not backed off. Returns True if the scheduler should loop
+        immediately for the next batch (re-checking higher-priority work first)."""
+        cfg = self.cfg
+        req_k, paused_k = f"{kind}_requested", f"{kind}_paused"
+        enabled = cfg["storage"]["auto_thumbs"] if kind == "thumbs" else bool((cfg.get(kind) or {}).get("enabled"))
+        if not ((enabled or getattr(self, req_k)) and not getattr(self, paused_k)):
+            return False
+        if time.time() < self.phase_backoff.get(kind, 0):
+            return False
+        con = db.connect(cfg["db_path"], readonly=True)
+        try:
+            todo = todo_fn(con, cfg)
+        finally:
+            con.close()
+        if not todo:
+            setattr(self, req_k, False)
+            return False
+        r = run_fn()
+        if r is None:  # interrupted by user activity or crash
+            return False
+        if r.get(f"{kind}_skipped"):
+            setattr(self, req_k, False)
+            self.say(f"{kind}: " + r[f"{kind}_skipped"])
+            return False
+        if r.get(f"{kind}_unreachable"):
+            self.phase_backoff[kind] = time.time() + 120
+            self.say(f"{kind}: model unreachable, retrying later: " + r[f"{kind}_unreachable"])
+            return False
+        if not r.get("left"):
+            setattr(self, req_k, False)
+            return False
+        if r.get(count_key, 0) + r.get(err_key, 0) > 0:
+            return not getattr(self, paused_k)
+        self.phase_backoff[kind] = time.time() + 120
+        return False
+
     def scheduler(self):
+        """Single sequential background pipeline: Inbox poll -> Sync/Extraction -> Thumbnails
+        -> Keywords -> Embeddings. Never runs two phases concurrently; lower-priority phases only
+        run when extraction is finished, disabled, or paused."""
         from .. import storage
         last_poll = last_purge = 0
+        dirs_ensured = False
+        was_unavailable = False
         while True:
             self.wake.clear()
             cfg = self.reload()
             try:
+                avail = storage.is_available(cfg)
+                if not avail:
+                    dirs_ensured = False
+                    if not was_unavailable:
+                        self.say(f"storage root unavailable: {storage.root(cfg)}")
+                        was_unavailable = True
+                    if self.sync_requested:
+                        self.sync_requested = False
+                        self.say("storage root unavailable; skipping sync")
+                elif was_unavailable:
+                    self.say(f"storage root available: {storage.root(cfg)}")
+                    was_unavailable = False
                 if self.busy() in (None, "sync"):
                     con = db.connect(cfg["db_path"])
                     try:
+                        if avail and not dirs_ensured:
+                            if not os.path.isdir(storage.inbox(cfg)):
+                                storage.ensure_dirs(cfg, con)
+                            dirs_ensured = True
                         now = time.time()
-                        if now - last_poll >= max(1, float(cfg["storage"]["inbox_poll_seconds"])):
+                        if avail and now - last_poll >= max(1, float(cfg["storage"]["inbox_poll_seconds"])):
                             storage.poll_inbox(cfg, con); last_poll = now
-                        if now - last_purge >= 86400:
+                        if avail and now - last_purge >= 86400:
                             storage.purge_trash(cfg, con); last_purge = now
                         pending = self.work(cfg, con)
                         if self.retry:
@@ -397,30 +378,33 @@ class State:
                     finally:
                         con.close()
                     scan, self.sync_requested = self.sync_requested, False
-                    if scan or ((cfg["storage"]["auto_extract"] or self.extract_requested) and not self.extract_paused
-                                and pending and self.idle()):
-                        self.run_index(scan=scan, auto=True)
-                        # Continue batches promptly; back off when plugins cannot make progress.
+                    can_extract = ((cfg["storage"]["auto_extract"] or self.extract_requested)
+                                   and not self.extract_paused and pending and self.idle()
+                                   and time.time() >= self.phase_backoff.get("extract", 0))
+                    if avail and (scan or can_extract):
+                        self.run_index(scan=scan, auto=not scan)
                         con = db.connect(cfg["db_path"], readonly=True)
                         try:
                             remaining = self.work(cfg, con)
                         finally:
                             con.close()
-                        if remaining and remaining < pending and not self.extract_paused:
-                            continue
                         if not remaining:
                             self.extract_requested = False
-                    if cfg["storage"]["auto_thumbs"] and not self.thumbs_paused and self.busy() is None and self.idle():
-                        from .. import thumbs
-                        con = db.connect(cfg["db_path"], readonly=True)
-                        try:
-                            todo = thumbs.pending(con)
-                        finally:
-                            con.close()
-                        if todo:
-                            r = self.run_thumbs()
-                            if r and r.get("left") and r.get("thumbs", 0) + r.get("failed", 0) and not self.thumbs_paused:
-                                continue
+                        elif (scan or remaining < pending) and (cfg["storage"]["auto_extract"] or self.extract_requested) \
+                                and not self.extract_paused and self.idle():
+                            continue  # keep draining extraction before starting lower-priority phases
+                        elif not scan and remaining >= pending and not self.extract_paused and self.idle() and not self.stopping:
+                            self.phase_backoff["extract"] = time.time() + 120
+                    if self.busy() is None and self.idle():
+                        from .. import thumbs, keywords as kw_mod, embeddings as emb_mod
+                        if avail and self._run_bg_phase("thumbs", lambda c, _: thumbs.pending(c), self.run_thumbs, "thumbs", "failed"):
+                            continue
+                        if self.busy() is None and self.idle() and self._run_bg_phase(
+                                "keywords", lambda c, _: kw_mod.todo(c), self.run_keywords, "keywords", "keyword_errors"):
+                            continue
+                        if self.busy() is None and self.idle() and self._run_bg_phase(
+                                "embeddings", lambda c, cf: emb_mod.todo(c, cf), self.run_embeddings, "embedded", "embed_errors"):
+                            continue
             except BlockingIOError:
                 pass
             except Exception as e:
@@ -671,13 +655,13 @@ def serve(cfg):
     con = db.connect(cfg["db_path"])
     try:
         storage.ensure_dirs(cfg, con)
+    except OSError as e:
+        print(f"filedex: storage root unavailable at startup ({e}); waiting for mount", flush=True)
     finally:
         con.close()
     host, port = cfg["web"]["host"], int(cfg["web"]["port"])
     Server.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
     httpd = Server((host, port), Req)
     threading.Thread(target=S.scheduler, daemon=True).start()
-    threading.Thread(target=S.keyword_loop, daemon=True).start()
-    threading.Thread(target=S.embed_loop, daemon=True).start()
     print(f"filedex web on [{host}]:{port}", flush=True)
     httpd.serve_forever()

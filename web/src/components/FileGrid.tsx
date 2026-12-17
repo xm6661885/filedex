@@ -22,6 +22,7 @@ export interface GridProps {
   onToggle: (i: number, range: boolean) => void
   onTag?: (tag: string) => void
   highlight?: boolean
+  query?: string
   showCat?: boolean
   extra?: (r: FileRow, i: number) => ComponentChildren
   sub?: (r: FileRow) => ComponentChildren
@@ -31,6 +32,59 @@ const hl = (s: string) => {
   const out: ComponentChildren[] = []
   s.split(/(\[[^\]]*\])/).forEach((x, i) => out.push(x.startsWith('[') && x.endsWith(']') ? <mark key={i}>{x.slice(1, -1)}</mark> : x))
   return out
+}
+
+function queryTerms(q?: string): string[] {
+  if (!q) return []
+  const out: string[] = []
+  const rx = /"([^"]+)"|(\S+)/g
+  let m: RegExpExecArray | null
+  while ((m = rx.exec(q))) {
+    if (m[1]) out.push(m[1])
+    else if (m[2] && !m[2].startsWith('-')) out.push(...m[2].split('|').filter(Boolean))
+  }
+  return out.map((t) => t.toLowerCase()).filter(Boolean)
+}
+
+function hlTerms(s: string, terms: string[]): ComponentChildren {
+  if (!terms.length) return s
+  const low = s.toLowerCase()
+  const spans: [number, number][] = []
+  for (const t of terms) {
+    let j = low.indexOf(t)
+    while (j >= 0) { spans.push([j, j + t.length]); j = low.indexOf(t, j + t.length) }
+  }
+  if (!spans.length) return s
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: [number, number][] = []
+  for (const [x, y] of spans) {
+    if (merged.length && x <= merged[merged.length - 1][1]) merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], y)
+    else merged.push([x, y])
+  }
+  const out: ComponentChildren[] = []
+  let k = 0
+  merged.forEach(([x, y], i) => {
+    if (x > k) out.push(s.slice(k, x))
+    out.push(<mark key={i}>{s.slice(x, y)}</mark>)
+    k = y
+  })
+  if (k < s.length) out.push(s.slice(k))
+  return out
+}
+
+const REASON_LABEL: Record<string, string> = { name: 'Name', path: 'Path', content: 'Content', keyword: 'Keywords', semantic: 'Semantic', visual: 'Visual' }
+
+function MatchBadges({ m }: { m?: FileRow['match'] }) {
+  if (!m?.reasons?.length) return null
+  return (
+    <span class="match-badges">
+      {m.reasons.map((k) => {
+        const sem = k === 'semantic' || k === 'visual'
+        const lbl = REASON_LABEL[k] || k
+        return <span key={k} class={cls('mtag', sem && 'mtag-sem')}>{sem && m.sim != null ? `${lbl} ${m.sim}%` : lbl}</span>
+      })}
+    </span>
+  )
 }
 
 export function TagChips({ tags, max = 5, onTag, full }: { tags?: FileRow['tags']; max?: number; onTag?: (t: string) => void; full?: boolean }) {
@@ -49,6 +103,7 @@ export function TagChips({ tags, max = 5, onTag, full }: { tags?: FileRow['tags'
 
 export function FileGrid(p: GridProps) {
   const selecting = p.sel.size > 0
+  const terms = p.highlight ? queryTerms(p.query) : []
   const dragStart = (e: DragEvent, r: FileRow) => {
     if (!r.id) return
     const ids = p.sel.has(r.id) ? [...p.sel.keys()] : [r.id]
@@ -65,7 +120,8 @@ export function FileGrid(p: GridProps) {
           <div key={r.id ?? r.path} class={cls('fc', on && 'sel')} style={{ '--i': Math.min(i, 24) }} draggable={drag && !!r.id} onDragStart={(e) => dragStart(e as any, r)} {...lp(r, i)}>
             <button type="button" class="fc-body" onClick={(e) => (selecting || e.shiftKey || e.ctrlKey || e.metaKey) && r.id ? p.onToggle(i, e.shiftKey) : p.onOpen(i)} title={r.path}>
               <Thumb r={r} />
-              <span class="cap"><span class="nm">{r.name}</span><span class="sm meta">{r.is_dir ? 'Folder' : `${hs(r.size)} · ${day(r.mtime)}`}</span></span>
+              <span class="cap"><span class="nm">{terms.length ? hlTerms(r.name, terms) : r.name}</span>
+                <span class="sm meta">{r.is_dir ? 'Folder' : `${hs(r.size)} · ${day(r.mtime)}`}{p.highlight && r.match?.sim != null ? ` · ${r.match.sim}%` : ''}</span></span>
             </button>
             {r.id && <button type="button" class="ckb" role="checkbox" aria-checked={on} aria-label={`Select ${r.name}`} onClick={() => p.onToggle(i, false)}><Ic.ICheck size={14} /></button>}
             {r.id && p.onEdit && <button type="button" class="fc-edit" aria-label={`Edit ${r.name}`} title="Edit tags and details" onClick={() => p.onEdit!(i)}><Ic.IEdit size={15} /></button>}
@@ -87,9 +143,14 @@ export function FileGrid(p: GridProps) {
             <span class="fr-ic">{r.thumb || isSvg(r) ? <Thumb r={r} icon={20} /> : <FileIcon r={r} />}</span>
             <div class="fr-main">
               <button type="button" class="fr-name" onClick={(e) => (selecting || e.shiftKey) && r.id ? p.onToggle(i, e.shiftKey) : p.onOpen(i)} title={r.path}>
-                {p.highlight && r.snip !== undefined ? hl(r.name) : r.name}
+                {terms.length ? hlTerms(r.name, terms) : r.name}
               </button>
-              {p.highlight && r.snip && r.snip.replace(/[…[\]\s]/g, '') && <div class="snip">{hl(r.snip)}</div>}
+              {p.highlight && (r.match?.reasons?.length || (r.snip && r.snip.replace(/[…[\]\s]/g, ''))) && (
+                <div class="match-row">
+                  <MatchBadges m={r.match} />
+                  {r.snip && r.snip.replace(/[…[\]\s]/g, '') && <span class="snip">{hl(r.snip)}</span>}
+                </div>
+              )}
               {p.sub?.(r)}
               <TagChips tags={r.tags} max={8} onTag={p.onTag} full={p.fullTags} />
             </div>

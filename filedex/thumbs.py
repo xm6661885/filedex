@@ -29,14 +29,20 @@ def cache_path(cfg, fid, size, mtime):
     return d, os.path.join(d, f"{fid}-{size}-{int(mtime)}.jpg")
 
 
+def _ffmpeg():
+    extra = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"])
+    return shutil.which("ffmpeg") or shutil.which("ffmpeg", path=extra)
+
+
 def make(p, ext, size):
     """JPEG bytes for an image or a video frame. Raises ThumbError."""
     if ext in VIDEO_EXTS:
-        if not shutil.which("ffmpeg"):
+        ffmpeg = _ffmpeg()
+        if not ffmpeg:
             raise ThumbError(415, "ffmpeg not installed")
         for ss in ("3", "0"):  # keyframes only: 4K HEVC is slow to decode on this CPU
             try:
-                r = subprocess.run(["ffmpeg", "-v", "error", "-threads", "1", "-skip_frame", "nokey", "-ss", ss, "-i", p,
+                r = subprocess.run([ffmpeg, "-v", "error", "-threads", "1", "-skip_frame", "nokey", "-ss", ss, "-i", p,
                                     "-map", "0:v:0", "-frames:v", "1", "-vf", f"scale='min({size},iw)':-2",
                                     "-f", "image2", "-c:v", "mjpeg", "-q:v", "5", "-"], capture_output=True, timeout=90)
             except subprocess.TimeoutExpired:
@@ -147,6 +153,8 @@ def _todo(con, limit):
 
 def run(cfg, con, limit=None, force=False, log=None, stop=None):
     """Generate grid thumbnails for files that need one, newest first. Returns counts."""
+    if not os.path.isdir(os.path.realpath(os.path.expanduser(cfg["storage"]["root"]))):
+        return {"thumbs": 0, "failed": 0, "left": pending(con)}
     if force:
         con.execute(f"UPDATE files SET thumb_mtime=NULL WHERE ext IN ({EXT_SQL})"); con.commit()
     done = failed = 0

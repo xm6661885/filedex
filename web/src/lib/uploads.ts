@@ -3,7 +3,7 @@
 // a 409 (still busy after that, e.g. a long sync) backs off and retries. Name clashes get "name (2).ext".
 
 import { signal } from '@preact/signals'
-import { authed, bumpFiles, toast } from './store'
+import { authed, bumpFiles, status, toast } from './store'
 import { go, href } from './router'
 
 export interface Up {
@@ -41,6 +41,10 @@ const set = (u: Up, patch: Partial<Up>) => {
 export const folderTags: { ask: (folders: FolderInfo[]) => Promise<FolderPlan | null> } = { ask: async () => ({ tags: [], after: '' }) }
 
 export async function enqueue(items: { file: File; dir: string }[]) {
+  if (status.value?.storage_available === false) {
+    toast('Storage is disconnected — cannot upload right now', 'error')
+    return
+  }
   const hiddenOf = (x: { file: File; dir: string }) => x.file.name.startsWith('.') || x.dir.split('/').some((s) => s.startsWith('.'))
   const ok = items.filter((x) => !hiddenOf(x))
   if (!ok.length) { toast(items.length ? `Nothing to upload: all ${items.length} files are hidden (name starts with .)` : 'No files to upload'); return }

@@ -106,9 +106,10 @@ export function Editor({ id, fromPreview, onClose: closeAll, onPreview, onTag, o
               <Btn kind="p" type="submit" busy={busy === 'Renaming'} disabled={name.trim() === d.name}>Rename</Btn>
             </form>
             <p class="meta small">If the extension changes, the file moves to the matching category.</p>
-            {inInbox && <div class="row ed-org"><span class="grow">This file is in the <b>Inbox</b>. File it into:</span>
-              {storageInfo.value?.categories.filter((c) => !c.dirs).map((c) =>
-                <Btn key={c.name} kind={c.name === d.suggested || (c.ext || []).includes((d.ext || '').toLowerCase()) ? 'p' : 's'} onClick={() => organize(c.name)}>{c.name}</Btn>)}
+            {inInbox && <div class="ed-org">
+              <div class="small">This file is in the <b>Inbox</b>. File it into:</div>
+              <div class="row">{storageInfo.value?.categories.filter((c) => !c.dirs).map((c) =>
+                <Btn key={c.name} kind={c.name === d.suggested || (c.ext || []).includes((d.ext || '').toLowerCase()) ? 'p' : 's'} onClick={() => organize(c.name)}>{c.name}</Btn>)}</div>
             </div>}
           </section>
 

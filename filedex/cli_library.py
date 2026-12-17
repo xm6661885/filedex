@@ -35,10 +35,6 @@ def _print_plan(p, show):
 
 def cmd_library(a, cfg):
     act = a.lib_cmd
-    if act == "journals":
-        for j in library.journals(cfg):
-            print(f"{j['name']}  {j['ops']} ops{'  (undone)' if j['undone'] else ''}")
-        return
     if act in ("plan", "apply"):
         p = library.plan(cfg, _specs(a, cfg), settle_minutes=a.settle)
         if a.json:
@@ -56,8 +52,6 @@ def cmd_library(a, cfg):
         if act == "apply":
             _print_plan(p, 0)
             r = library.apply(cfg, p["ops"], log=lambda m: print(m, flush=True) if a.verbose or m.startswith(("[error]", "library:")) else None)
-        elif act == "undo":
-            r = library.undo(cfg, a.journal, log=lambda m: print(m, flush=True))
         print(json.dumps(r, ensure_ascii=False))
     finally:
         os.close(fd)
@@ -105,9 +99,8 @@ def cmd_llm(a, cfg):
 
 
 def register(sub):
-    p = sub.add_parser("library", aliases=["lib"], help="flat-by-type library: import/organize/undo")
+    p = sub.add_parser("library", aliases=["lib"], help="flat-by-type library: import/organize")
     ls = p.add_subparsers(dest="lib_cmd", required=True)
-    ls.add_parser("journals", help="list apply journals (for undo)")
     for name in ("plan", "apply"):
         s = ls.add_parser(name, help="dry run (plan) or execute (apply)")
         s.add_argument("path", nargs="*", help="ad-hoc source paths (copy unless --move)")
@@ -121,7 +114,6 @@ def register(sub):
         s.add_argument("--save", help="plan: also save JSON")
         s.add_argument("-v", "--verbose", action="store_true", help="apply: print every op")
         s.add_argument("--wait", action="store_true", help="wait for a running indexer")
-    s = ls.add_parser("undo", help="reverse an apply (journal name from `journals`)"); s.add_argument("journal")
     p.set_defaults(fn=cmd_library)
 
     p = sub.add_parser("token", help="API tokens for apps/scripts (Authorization: Bearer)")

@@ -5,7 +5,7 @@ filedex modules read the environment), and a tiny local HTTP server stands in fo
 """
 import http.server, json, os, shutil, socketserver, sys, tempfile, threading, time, unittest
 
-TMP = tempfile.mkdtemp(prefix="fdx-test-")
+TMP = os.path.realpath(tempfile.mkdtemp(prefix="fdx-test-"))
 os.environ["FILEDEX_CONFIG_DIR"] = os.path.join(TMP, "cfg")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -305,14 +305,6 @@ class LibraryTests(Base):
         # re-planning the same sources finds nothing new (origin-based idempotency)
         p2 = library.plan(self.cfg, spec)
         self.assertEqual([o for o in p2["ops"] if o["op"] != "dedupe"], [], p2["ops"])
-        # undo removes the copies (unchanged), keeps sources
-        library.undo(self.cfg, r["journal"])
-        self.assertFalse(os.path.exists(os.path.join(self.lib, "Pictures", "1.gif")))
-        self.assertFalse(os.path.exists(os.path.join(self.lib, "Projects", "App")))
-        self.assertTrue(os.path.exists(os.path.join(self.src, "Pictures", "收藏", "1.gif")))
-        c = self.con()
-        self.assertIsNone(self.fid(os.path.join(self.lib, "Pictures", "1.gif")))
-        c.close()
 
 # ---------------------------------------------------------------- llm + tokens + config
 class MiscTests(Base):

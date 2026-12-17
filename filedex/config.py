@@ -2,9 +2,9 @@
 import copy, json, os, threading
 
 HOME = os.path.expanduser("~")
-CONFIG_DIR = os.environ.get("FILEDEX_CONFIG_DIR", os.path.join(HOME, ".config", "filedex"))
-CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_DIR = os.environ.get("FILEDEX_CONFIG_DIR", os.path.join(REPO, "data"))
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 SUGGEST_PROMPT = """你在为个人文件库打标签。标签是用 / 分隔的层级路径，第一段是维度，例如：
 人物/<人名或角色>  主题/<话题>/<子话题>  来源/<平台或渠道>  项目/<项目名>  类型/<内容语义类型>  机构/<单位>  时间/<事件或时期>  状态/<处理状态>
@@ -43,7 +43,7 @@ Notes:
 
 
 DEFAULT = {
-    "db_path": os.path.join(HOME, ".local", "share", "filedex", "index.db"),
+    "db_path": os.path.join(REPO, "data", "index.db"),
     "exclude": [  # fnmatch against basename or full path
         ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
         ".npm", ".local/share/Trash", ".local/share/filedex", "*.pyc", "*.sqlite-wal", "*.db-wal", "*.db-shm",
@@ -86,7 +86,7 @@ DEFAULT = {
     # LLM keywords generated from each file's extracted content (filedex/keywords.py).
     # prompt placeholders: {content} {name} {path} {max}
     "keywords": {"enabled": False, "provider": "", "model": "", "max_keywords": 12, "body_chars": 4000,
-                 "max_output_tokens": 300, "concurrency": 2, "batch": 20,
+                 "max_output_tokens": 300, "batch": 20,
                  "prompt": "为下面的文件内容提取最多 {max} 个检索关键词：人物、地点、作品、主题、专有名词和核心概念，"
                            "可补充常用同义词或中英文对照。只输出 JSON 字符串数组，例如 [\"关键词1\", \"关键词2\"]。\n\n"
                            "文件名：{name}\n内容：\n{content}"},
@@ -138,7 +138,7 @@ DEFAULT = {
     },
     # materialized tag tree as symlinks for Finder/Samba/openlist browsing; dir excluded from scans
     "views": {"dir": "", "auto": False},
-    "web": {"host": "::", "port": 8768, "password": "070827", "secret": ""},
+    "web": {"host": "0.0.0.0", "port": 8768, "password": "070827", "secret": ""},
 }
 
 _lock = threading.Lock()

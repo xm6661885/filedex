@@ -10,7 +10,7 @@ or automatic import sources.
 | module | responsibility |
 |---|---|
 | `storage.py` | categories, Inbox publication/listing/polling, organize/split, rename, trash/restore/empty/purge, layout check/fix, rebalance |
-| `library.py` | migration import specs: plan/apply/undo, summaries and compatible JSONL journals |
+| `library.py` | migration import specs: plan/apply and summaries |
 | `indexer.py` | full scan, metadata registration, stable-id relocation, bounded extraction, after-index rules/backups/views |
 | `db.py` | schema v6, migrations, shared search/facet/tag/rule/bulk predicates + semantic/hybrid RRF search |
 | `keywords.py` | optional LLM keywords from extracted content: batch phase after extraction, manual edits, search/facet helpers |
@@ -146,7 +146,7 @@ changed mtime makes the file pending again, a failure is not retried until it ch
 child process when `storage.auto_thumbs` is on and nothing else is busy; user jobs and
 sync kill that batch (it resumes later). `filedex index` ends with a thumbnail pass
 unless `--no-thumbs`. Search/Inbox/ls rows carry `thumb` (cached and current), and the
-UI only requests `/api/thumb` for those; larger preview sizes are made on demand by a `filedex thumbs --one` child (the server never loads PIL). `/api/plugins` likewise runs `filedex plugins --json` in a child. SQLite connections use no mmap and a 2–4 MB page cache; the unit sets `MALLOC_ARENA_MAX=2`.
+UI only requests `/api/thumb` for those; larger preview sizes are made on demand by a `filedex thumbs --one` child (the server never loads PIL). `/api/plugins` likewise runs `filedex plugins --json` in a child. SQLite connections use no mmap and a 2–4 MB page cache.
 
 ## Frontend
 

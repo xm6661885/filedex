@@ -53,8 +53,8 @@ export function useSelection(rows: FileRow[], key: string) {
   return { sel, toggle, all, clear }
 }
 
-export function Results({ rows, total, page, pages, mode, grid, highlight, showCat, empty, extra, sub, bulk }:
-  { rows: FileRow[]; total: number; page: number; pages: number; mode: Mode; grid: boolean; highlight?: boolean; showCat?: boolean
+export function Results({ rows, total, page, pages, mode, grid, highlight, query, showCat, empty, extra, sub, bulk }:
+  { rows: FileRow[]; total: number; page: number; pages: number; mode: Mode; grid: boolean; highlight?: boolean; query?: string; showCat?: boolean
     empty: ComponentChildren; extra?: GridProps['extra']; sub?: GridProps['sub']; bulk?: { q: string; filters: Record<string, any> } }) {
   const p = route.value.params
   const S = useSelection(rows, route.value.view + p.toString().replace(/&?(open|edit)=\d+/g, ''))
@@ -113,7 +113,7 @@ export function Results({ rows, total, page, pages, mode, grid, highlight, showC
   return (
     <>
       {rows.length ? <FileGrid rows={rows} grid={grid} sel={S.sel} onOpen={open} onEdit={mode === 'trash' ? undefined : (i) => setParams({ edit: rows[i].id, open: null })}
-        onToggle={S.toggle} onTag={onTag} fullTags highlight={highlight} showCat={showCat} extra={extra} sub={sub} /> : empty}
+        onToggle={S.toggle} onTag={onTag} fullTags highlight={highlight} query={query} showCat={showCat} extra={extra} sub={sub} /> : empty}
       <Pager page={page} pages={pages} onPage={(n) => { setParams({ page: n > 1 ? n : null }); document.getElementById('main')?.scrollTo(0, 0) }} />
       {rows.length > 0 && <p class="meta center small">{total.toLocaleString()} item{total === 1 ? '' : 's'}{pages > 1 ? ` · page ${page} of ${pages}` : ''}</p>}
       {bar}

@@ -46,5 +46,43 @@ export const get = <T = any>(path: string, q?: Q, opt: { signal?: AbortSignal; q
   request<T>('GET', path + qs(q), undefined, opt.signal, opt.quiet)
 export const post = <T = any>(path: string, body: unknown = {}) => request<T>('POST', path, body)
 
+/** Streaming search (NDJSON): emits stage labels while waiting on the model/vector DB without triggering TopProgress. */
+export async function streamSearch<T = any>(q: Q, onStage: (stage: string, label: string) => void, signal?: AbortSignal): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch('/api/search' + qs({ ...q, stream: 1 }), { credentials: 'same-origin', signal })
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') throw e
+    throw new ApiError(0, 'Network error. Check your connection.')
+  }
+  if (res.status === 401) authed.value = false
+  if (!res.ok) {
+    const data: any = await res.json().catch(() => ({}))
+    throw new ApiError(res.status, data?.error || `Request failed (${res.status})`)
+  }
+  const reader = res.body?.getReader()
+  if (!reader) return (await res.json()) as T
+  const dec = new TextDecoder()
+  let buf = ''
+  let result: T | null = null
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += dec.decode(value, { stream: true })
+    let nl: number
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim()
+      buf = buf.slice(nl + 1)
+      if (!line) continue
+      const ev = JSON.parse(line)
+      if (ev.error) throw new ApiError(400, ev.error)
+      if (ev.stage && ev.label) onStage(ev.stage, ev.label)
+      if (ev.done) result = ev as T
+    }
+  }
+  if (result === null) throw new ApiError(500, 'Search stream ended unexpectedly')
+  return result
+}
+
 export const fileUrl = (id: number, inline = false) => `/api/file?id=${id}${inline ? '&inline=1' : ''}`
 export const thumbUrl = (id: number, size = 320) => `/api/thumb?id=${id}&size=${size}`
