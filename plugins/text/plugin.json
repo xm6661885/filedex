@@ -1,6 +1,6 @@
 {
   "name": "text",
-  "description": "文档类纯文本（txt/md/日志/配置/字幕等）：全文进索引，自动识别 UTF-8/GBK 等编码",
+  "description": "文件類純文字（txt/md/日誌/設定/字幕等）：全文進索引，自動識別 UTF-8/GBK 等編碼",
   "extensions": [
     ".txt",
     ".md",

@@ -1,6 +1,6 @@
 {
   "name": "office",
-  "description": "Office 文档（docx/xlsx/pptx）：通过 officecli view text 提取全文",
+  "description": "Office 文件（docx/xlsx/pptx）：透過 officecli view text 提取全文",
   "extensions": [
     ".docx",
     ".xlsx",

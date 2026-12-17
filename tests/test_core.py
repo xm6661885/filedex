@@ -9,13 +9,13 @@ TMP = os.path.realpath(tempfile.mkdtemp(prefix="fdx-test-"))
 os.environ["FILEDEX_CONFIG_DIR"] = os.path.join(TMP, "cfg")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from filedex import config, db, library, llm, tags, tokens  # noqa: E402
+from filedex import config, db, keywords, library, llm, tags, tokens  # noqa: E402
 from filedex.indexer import Indexer  # noqa: E402
 
 
 # ---------------------------------------------------------------- fake OpenAI-compatible endpoint
 class FakeLLM(http.server.BaseHTTPRequestHandler):
-    reply = '["人物/测试员", "主题/单元测试"]'
+    reply = '["人物/測試員", "主題/單元測試"]'
     calls = []
 
     def log_message(self, *a):
@@ -99,43 +99,43 @@ class TagTests(Base):
         self.index()
         c = self.con()
         fa, fb = self.fid(a), self.fid(b)
-        tags.add(c, [fa], ["人物/永雏塔菲/表情", "主题/测试"])
+        tags.add(c, [fa], ["人物/永雛塔菲/表情", "主題/測試"])
         tags.add(c, [fb], ["人物/晴小姐"])
         c.commit()
         # hierarchy: parent counts include descendants, de-duplicated per file
         top = {x["name"]: x["count"] for x in tags.tree(c)["children"]}
         self.assertEqual(top["人物"], 2)
-        self.assertEqual(top["主题"], 1)
+        self.assertEqual(top["主題"], 1)
         sub = {x["label"]: x["count"] for x in tags.tree(c, "人物")["children"]}
-        self.assertEqual(sub, {"永雏塔菲": 1, "晴小姐": 1})
+        self.assertEqual(sub, {"永雛塔菲": 1, "晴小姐": 1})
         # search by parent tag matches descendants; unknown tag matches nothing
         self.assertEqual(len(db.search(c, "", tags=["人物"])), 2)
-        self.assertEqual(len(db.search(c, "", tags=["人物/永雏塔菲"])), 1)
+        self.assertEqual(len(db.search(c, "", tags=["人物/永雛塔菲"])), 1)
         self.assertEqual(len(db.search(c, "", tags=["不存在"])), 0)
         self.assertEqual(len(db.search(c, "hello", not_tags=["人物/晴小姐"])), 1)
         self.assertEqual(tags.tree(c)["untagged"], 0)
         # case-insensitive, whitespace-normalized names
-        tags.add(c, [fb], [" 人物 / 永雏塔菲 "]); c.commit()
-        self.assertEqual(len(db.search(c, "", tags=["人物/永雏塔菲"])), 2)
+        tags.add(c, [fb], [" 人物 / 永雛塔菲 "]); c.commit()
+        self.assertEqual(len(db.search(c, "", tags=["人物/永雛塔菲"])), 2)
         # rename merges into an existing tag, rules follow
         rid = tags.save_rule(c, {"name": "r", "query": "beta", "tags": ["人物/晴小姐"]})
-        tags.rename(c, "人物/晴小姐", "人物/永雏塔菲"); c.commit()
+        tags.rename(c, "人物/晴小姐", "人物/永雛塔菲"); c.commit()
         self.assertEqual(json.loads(c.execute("SELECT tags FROM rules WHERE id=?", (rid,)).fetchone()[0]),
-                         ["人物/永雏塔菲"])
+                         ["人物/永雛塔菲"])
         self.assertIsNone(db.tag_index(c).id("人物/晴小姐"))
         # moving a subtree under a new parent
-        tags.rename(c, "人物/永雏塔菲", "角色/虚拟主播/永雏塔菲"); c.commit()
-        self.assertIsNotNone(db.tag_index(c).id("角色/虚拟主播/永雏塔菲/表情"))
+        tags.rename(c, "人物/永雛塔菲", "角色/虛擬主播/永雛塔菲"); c.commit()
+        self.assertIsNotNone(db.tag_index(c).id("角色/虛擬主播/永雛塔菲/表情"))
         self.assertEqual(len(db.search(c, "", tags=["角色"])), 2)
         with self.assertRaises(ValueError):
             tags.rename(c, "角色", "角色/x")
         # delete removes the subtree and prunes now-empty parents
         tags.delete(c, "角色"); c.commit()
         self.assertEqual(len(db.search(c, "", tags=["角色"])), 0)
-        self.assertEqual({r[0] for r in c.execute("SELECT name FROM tags")}, {"主题", "主题/测试"})
+        self.assertEqual({r[0] for r in c.execute("SELECT name FROM tags")}, {"主題", "主題/測試"})
         # pinned tags survive without files
-        tags.set_meta(c, "状态/待整理", color="#ff8800"); tags.prune(c); c.commit()
-        self.assertIsNotNone(db.tag_index(c).id("状态/待整理"))
+        tags.set_meta(c, "狀態/待整理", color="#ff8800"); tags.prune(c); c.commit()
+        self.assertIsNotNone(db.tag_index(c).id("狀態/待整理"))
         c.close()
 
     def test_rules_sync_and_templates(self):
@@ -145,22 +145,22 @@ class TagTests(Base):
         self.index()
         c = self.con()
         rid = tags.save_rule(c, {"name": "taffy", "query": "taffy", "filters": {"field": "name"},
-                                 "tags": ["人物/永雏塔菲"]})
+                                 "tags": ["人物/永雛塔菲"]})
         rid2 = tags.save_rule(c, {"name": "projects", "filters": {"under": [os.path.join(self.lib, "Projects")]},
-                                  "tags": ["项目/{1}", "格式/{ext}"]})
+                                  "tags": ["專案/{1}", "格式/{ext}"]})
         res = tags.run_rules(c)
         self.assertTrue(all("error" not in r for r in res), res)
-        self.assertEqual([x["path"] for x in db.search(c, "", tags=["人物/永雏塔菲"])], [p1])
-        self.assertEqual([x["path"] for x in db.search(c, "", tags=["项目/Demo"])], [p3])
+        self.assertEqual([x["path"] for x in db.search(c, "", tags=["人物/永雛塔菲"])], [p1])
+        self.assertEqual([x["path"] for x in db.search(c, "", tags=["專案/Demo"])], [p3])
         self.assertEqual([x["path"] for x in db.search(c, "", tags=["格式/py"])], [p3])
         # file stops matching -> rule tag removed; manual tag on the same tag survives
-        tags.add(c, [self.fid(p1)], ["人物/永雏塔菲"]); c.commit()
+        tags.add(c, [self.fid(p1)], ["人物/永雛塔菲"]); c.commit()
         os.rename(p2, os.path.join(self.lib, "Pictures", "taffy_2.png"))
         c.close(); self.index(); c = self.con()
-        self.assertEqual(len(db.search(c, "", tags=["人物/永雏塔菲"])), 2)
+        self.assertEqual(len(db.search(c, "", tags=["人物/永雛塔菲"])), 2)
         c.execute("UPDATE rules SET enabled=0 WHERE id=?", (rid,)); c.commit()
         tags.run_rules(c)
-        names = [x["name"] for x in db.search(c, "", tags=["人物/永雏塔菲"])]
+        names = [x["name"] for x in db.search(c, "", tags=["人物/永雛塔菲"])]
         self.assertEqual(names, ["taffy_1.png"])  # only the manual link remains
         # validation
         with self.assertRaises(ValueError):
@@ -173,26 +173,26 @@ class TagTests(Base):
         self.assertEqual(prev["count"], 1)
         self.assertEqual(prev["sample"][0]["tags"], ["t/main"])
         tags.delete_rule(c, rid2); c.commit()
-        self.assertEqual(len(db.search(c, "", tags=["项目"])), 0)
+        self.assertEqual(len(db.search(c, "", tags=["專案"])), 0)
         c.close()
 
     def test_suggestions(self):
-        p = write(os.path.join(self.lib, "Documents", "note.md"), "关于单元测试的笔记 " * 10)
+        p = write(os.path.join(self.lib, "Documents", "note.md"), "關於單元測試的筆記 " * 10)
         self.index()
-        FakeLLM.reply = '好的：["人物/测试员", "主题/单元测试", "主题/单元测试"]'
+        FakeLLM.reply = '好的：["人物/測試員", "主題/單元測試", "主題/單元測試"]'
         st = tags.suggest(self.cfg, [self.fid(p)])
         self.assertEqual(st["suggested"], 2)
         prompt = FakeLLM.calls[-1]["messages"][0]["content"]
         self.assertIn("note.md", prompt)
-        self.assertIn("关于单元测试", prompt)
+        self.assertIn("關於單元測試", prompt)
         c = self.con()
         pend = tags.pending(c)
         self.assertEqual(pend["total"], 1)
-        self.assertEqual(tags.resolve_suggestions(c, True, self.fid(p), ["主题/单元测试"]), 1)
+        self.assertEqual(tags.resolve_suggestions(c, True, self.fid(p), ["主題/單元測試"]), 1)
         self.assertEqual(tags.resolve_suggestions(c, False, self.fid(p)), 1)
         c.commit()
         ft = tags.of_file(c, self.fid(p))
-        self.assertEqual([(t["tag"], t["sources"]) for t in ft], [("主题/单元测试", ["llm"])])
+        self.assertEqual([(t["tag"], t["sources"]) for t in ft], [("主題/單元測試", ["llm"])])
         self.assertEqual(tags.pending(c)["total"], 0)
         c.close()
 
@@ -200,17 +200,17 @@ class TagTests(Base):
         p = write(os.path.join(self.lib, "Documents", "exp.txt"), "export me")
         self.index()
         c = self.con()
-        tags.add(c, [self.fid(p)], ["主题/导出"]); tags.set_meta(c, "主题/导出", icon="📦")
-        tags.save_rule(c, {"name": "exp", "query": "export", "tags": ["主题/规则"]})
+        tags.add(c, [self.fid(p)], ["主題/匯出"]); tags.set_meta(c, "主題/匯出", icon="📦")
+        tags.save_rule(c, {"name": "exp", "query": "export", "tags": ["主題/規則"]})
         c.commit()
         data = tags.export(c)
-        tags.delete(c, "主题"); c.execute("DELETE FROM rules"); c.commit()
+        tags.delete(c, "主題"); c.execute("DELETE FROM rules"); c.commit()
         r = tags.import_(c, json.loads(json.dumps(data)))
         c.commit()
         self.assertEqual(r["missing_files"], 0)
         tags.run_rules(c)
-        self.assertEqual({t["tag"] for t in tags.of_file(c, self.fid(p))}, {"主题/导出", "主题/规则"})
-        self.assertEqual(c.execute("SELECT icon FROM tags WHERE name='主题/导出'").fetchone()[0], "📦")
+        self.assertEqual({t["tag"] for t in tags.of_file(c, self.fid(p))}, {"主題/匯出", "主題/規則"})
+        self.assertEqual(c.execute("SELECT icon FROM tags WHERE name='主題/匯出'").fetchone()[0], "📦")
         c.close()
 
 
@@ -221,7 +221,7 @@ class MoveTests(Base):
         self.index()
         c = self.con()
         fid = self.fid(p)
-        tags.add(c, [fid], ["主题/移动"]); c.commit(); c.close()
+        tags.add(c, [fid], ["主題/移動"]); c.commit(); c.close()
         Indexer(self.cfg).manual_edit(p, "manual body zeta")
         # move + rename (same size/mtime/ext, unique) and a plain move
         dst = os.path.join(self.lib, "Documents", "renamed.md")
@@ -235,7 +235,7 @@ class MoveTests(Base):
         self.assertEqual(r["id"], fid)
         self.assertEqual(r["status"], "manual")
         self.assertEqual(r["body"], "manual body zeta")
-        self.assertEqual([t["tag"] for t in tags.of_file(c, r["id"])], ["主题/移动"])
+        self.assertEqual([t["tag"] for t in tags.of_file(c, r["id"])], ["主題/移動"])
         self.assertIsNone(c.execute("SELECT 1 FROM files WHERE path=?", (p,)).fetchone())
         c.close()
 
@@ -261,17 +261,17 @@ class LibraryTests(Base):
         write(os.path.join(self.src, "Pictures", "塔菲表情", "1.gif"), b"gif1", old)
         write(os.path.join(self.src, "Pictures", "收藏", "1.gif"), b"gif2", old)          # name clash
         write(os.path.join(self.src, "Pictures", "收藏", "dup.gif"), b"gif1", old)        # same bytes as 1.gif
-        write(os.path.join(self.src, "SCNU", "2026.09", "课件.pdf"), b"%PDF", old)
+        write(os.path.join(self.src, "SCNU", "2026.09", "課件.pdf"), b"%PDF", old)
         write(os.path.join(self.src, "SCNU", "README.md"), "readme", old)
         write(os.path.join(self.src, "Projects", "App", ".git", "HEAD"), "ref", old)
         write(os.path.join(self.src, "Projects", "App", "main.py"), "print()", old)
         write(os.path.join(self.src, "Pictures", ".DS_Store"), b"junk", old)
         write(os.path.join(self.src, "Pictures", "new.png"), b"fresh")                   # unsettled
-        spec = [{"path": os.path.join(self.src, "Pictures"), "tags": ["来源/旧盘"],
-                 "map": {"塔菲表情": ["人物/永雏塔菲", "类型/表情包"], "收藏": ["状态/收藏"]}, "settle_minutes": 5},
-                {"path": os.path.join(self.src, "SCNU"), "tags": ["机构/华南师范大学"], "map": {"*": ["时间/{1}"]},
+        spec = [{"path": os.path.join(self.src, "Pictures"), "tags": ["來源/旧盘"],
+                 "map": {"塔菲表情": ["人物/永雛塔菲", "類型/表情包"], "收藏": ["狀態/收藏"]}, "settle_minutes": 5},
+                {"path": os.path.join(self.src, "SCNU"), "tags": ["機構/華南師範大學"], "map": {"*": ["時間/{1}"]},
                  "exclude": ["README.md"]},
-                {"path": os.path.join(self.src, "Projects"), "projects": True, "map": {"*": ["项目/{1}"]}}]
+                {"path": os.path.join(self.src, "Projects"), "projects": True, "map": {"*": ["專案/{1}"]}}]
         p = library.plan(self.cfg, spec)
         ops = {(o["op"], os.path.relpath(o["dst"], self.lib)): o for o in p["ops"]}
         # breadth-first, sorted walk: 塔菲表情 (U+5854) is visited before 收藏 (U+6536)
@@ -279,11 +279,11 @@ class LibraryTests(Base):
         self.assertIn(("copy", "Pictures/1 (收藏).gif"), ops)  # name clash, different bytes
         self.assertIn(("dedupe", "Pictures/1.gif"), ops)       # dup.gif: identical bytes, other name
         self.assertNotIn(("copy", "Pictures/dup.gif"), ops)
-        self.assertIn(("copy", "Documents/课件.pdf"), ops)
+        self.assertIn(("copy", "Documents/課件.pdf"), ops)
         self.assertIn(("tree", "Projects/App"), ops)
         self.assertEqual(p["skipped"]["unsettled"], 1)
-        self.assertEqual(ops[("copy", "Documents/课件.pdf")]["tags"], ["机构/华南师范大学", "时间/2026.09"])
-        self.assertEqual(ops[("tree", "Projects/App")]["tags"], ["项目/App"])
+        self.assertEqual(ops[("copy", "Documents/課件.pdf")]["tags"], ["機構/華南師範大學", "時間/2026.09"])
+        self.assertEqual(ops[("tree", "Projects/App")]["tags"], ["專案/App"])
         r = library.apply(self.cfg, p["ops"])
         self.assertEqual(r["errors"], 0, r)
         self.assertTrue(os.path.isfile(os.path.join(self.lib, "Projects", "App", ".git", "HEAD")))
@@ -291,11 +291,11 @@ class LibraryTests(Base):
         gif = self.fid(os.path.join(self.lib, "Pictures", "1.gif"))
         # dup.gif (收藏) had the same bytes: its tags were merged onto the kept copy
         self.assertEqual({t["tag"] for t in tags.of_file(c, gif)},
-                         {"来源/旧盘", "人物/永雏塔菲", "类型/表情包", "状态/收藏"})
+                         {"來源/旧盘", "人物/永雛塔菲", "類型/表情包", "狀態/收藏"})
         self.assertEqual(c.execute("SELECT origin FROM files WHERE id=?", (gif,)).fetchone()[0],
                          os.path.join(self.src, "Pictures", "塔菲表情", "1.gif"))
         main = self.fid(os.path.join(self.lib, "Projects", "App", "main.py"))
-        self.assertEqual([t["tag"] for t in tags.of_file(c, main)], ["项目/App"])
+        self.assertEqual([t["tag"] for t in tags.of_file(c, main)], ["專案/App"])
         c.close()
         # the scan afterwards keeps imported rows, tags and origins
         self.index()
@@ -369,26 +369,87 @@ class ThumbAndOrderTests(Base):
         self.index()
         c = self.con()
         fa, fb, fu = self.fid(a), self.fid(b), self.fid(u)
-        tags.add(c, [fa], ["歌手"]); tags.add(c, [fb], ["歌手/周杰伦", "歌手"]); tags.add(c, [fa, fb], ["状态"]); c.commit()
+        tags.add(c, [fa], ["歌手"]); tags.add(c, [fb], ["歌手/周杰倫", "歌手"]); tags.add(c, [fa, fb], ["狀態"]); c.commit()
         # direct: has the tag itself, none of its sub-tags
         self.assertEqual([r["id"] for r in db.search(c, "", direct=["歌手"])], [fa])
         self.assertEqual(tags.tree(c, "歌手")["direct"], 1)
         self.assertEqual([r["id"] for r in db.search(c, "", tagged=False)], [fu])
         # manual sibling order beats count order
-        self.assertEqual([x["name"] for x in tags.tree(c)["children"]], ["歌手", "状态"])
-        tags.reorder(c, ["状态", "歌手"]); c.commit()
-        self.assertEqual([x["name"] for x in tags.tree(c)["children"]], ["状态", "歌手"])
+        self.assertEqual([x["name"] for x in tags.tree(c)["children"]], ["歌手", "狀態"])
+        tags.reorder(c, ["狀態", "歌手"]); c.commit()
+        self.assertEqual([x["name"] for x in tags.tree(c)["children"]], ["狀態", "歌手"])
         with self.assertRaises(ValueError):
-            tags.reorder(c, ["状态", "歌手/周杰伦"])
+            tags.reorder(c, ["狀態", "歌手/周杰倫"])
         # move under another tag keeps the label and the files
-        self.assertEqual(tags.move(c, "歌手/周杰伦", "状态"), "状态/周杰伦"); c.commit()
-        self.assertEqual([r["id"] for r in db.search(c, "", tags=["状态/周杰伦"])], [fb])
-        self.assertEqual(tags.move(c, "状态/周杰伦", ""), "周杰伦"); c.commit()
-        tags.set_meta(c, "状态", hidden=True); c.commit()
+        self.assertEqual(tags.move(c, "歌手/周杰倫", "狀態"), "狀態/周杰倫"); c.commit()
+        self.assertEqual([r["id"] for r in db.search(c, "", tags=["狀態/周杰倫"])], [fb])
+        self.assertEqual(tags.move(c, "狀態/周杰倫", ""), "周杰倫"); c.commit()
+        tags.set_meta(c, "狀態", hidden=True); c.commit()
         kids = {x["name"]: x for x in tags.tree(c)["children"]}
-        self.assertTrue(kids["状态"]["hidden"]); self.assertFalse(kids["歌手"]["hidden"])
+        self.assertTrue(kids["狀態"]["hidden"]); self.assertFalse(kids["歌手"]["hidden"])
         ex = tags.export(c)
-        self.assertTrue(any(t["name"] == "状态" and t["hidden"] for t in ex["tags"]))
+        self.assertTrue(any(t["name"] == "狀態" and t["hidden"] for t in ex["tags"]))
+        c.close()
+
+
+class SearchTagAndRankingTests(Base):
+    def test_search_matches_tags_and_inherited_tags(self):
+        img_tag = write(os.path.join(self.lib, "Pictures", "img_001.png"), b"pngdata", mtime=100)
+        img_body = write(os.path.join(self.lib, "Pictures", "img_002.png"), b"pngdata", mtime=200)
+        folder_file = write(os.path.join(self.lib, "Pictures", "album", "shot.png"), b"pngdata", mtime=150)
+        other = write(os.path.join(self.lib, "Documents", "note.md"), "nothing related", mtime=300)
+        self.index()
+        c = self.con()
+        f_tag, f_body = self.fid(img_tag), self.fid(img_body)
+        f_fold, f_other = self.fid(folder_file), self.fid(other)
+        f_album = self.fid(os.path.join(self.lib, "Pictures", "album"))
+        # img_002 only mentions 講解石 in body; img_001 only has tag 人物/講解石; album inherits tag
+        c.execute("UPDATE fts SET body=? WHERE rowid=?", ("這張圖裡有講解石在桌子上", f_body))
+        tags.add(c, [f_tag], ["人物/講解石"], source="manual")
+        tags.add(c, [f_album], ["人物/講解石"], source="manual")
+        c.commit()
+
+        rows = db.search(c, "講解石", with_tags=True)
+        ids = [r["id"] for r in rows]
+        self.assertEqual(set(ids), {f_tag, f_body, f_fold})
+        self.assertNotIn(f_other, ids)
+        # manual direct tag ranks above inherited folder tag and body-only match
+        self.assertEqual(ids[0], f_tag)
+        self.assertEqual(ids[-1], f_body)
+        by_id = {r["id"]: r for r in rows}
+        self.assertIn("tag", by_id[f_tag]["match"]["reasons"])
+        self.assertIn("tag", by_id[f_fold]["match"]["reasons"])
+        self.assertIn("Tags:", by_id[f_tag]["snip"])
+        self.assertIn("[講解石]", by_id[f_tag]["snip"])
+
+        # Negation excludes tagged files too
+        neg_ids = [r["id"] for r in db.search(c, "img_00 -講解石")]
+        self.assertEqual(neg_ids, [])
+
+        # Explicit field=name or field=content does not match tags
+        self.assertEqual(db.search(c, "講解石", field="name"), [])
+        self.assertEqual([r["id"] for r in db.search(c, "講解石", field="content")], [f_body])
+        c.close()
+
+    def test_ranking_short_and_long_queries(self):
+        exact = write(os.path.join(self.lib, "Documents", "礦石.md"), "plain", mtime=10)
+        name_hit = write(os.path.join(self.lib, "Documents", "關於礦石筆記.md"), "plain", mtime=20)
+        tag_manual = write(os.path.join(self.lib, "Pictures", "a.png"), b"x", mtime=30)
+        tag_auto = write(os.path.join(self.lib, "Pictures", "b.png"), b"x", mtime=40)
+        kw_hit = write(os.path.join(self.lib, "Documents", "c.md"), "unrelated", mtime=50)
+        body_hit = write(os.path.join(self.lib, "Documents", "d.md"), "這裡面提到了礦石兩個字", mtime=600)
+        self.index()
+        c = self.con()
+        fe, fn, ftm, fta, fk, fb = (self.fid(p) for p in (exact, name_hit, tag_manual, tag_auto, kw_hit, body_hit))
+        tags.add(c, [ftm], ["礦石"], source="manual")
+        tags.add(c, [fta], ["礦石"], source="llm")
+        keywords.set_manual(c, fk, ["礦石"])
+        c.commit()
+
+        ids = [r["id"] for r in db.search(c, "礦石")]
+        self.assertEqual(set(ids), {fe, fn, ftm, fta, fk, fb})
+        # Exact filename (-30) > manual exact tag (-28) > name substring (-18) > auto tag (-14) > kw (-8) > body (-2)
+        self.assertEqual(ids, [fe, ftm, fn, fta, fk, fb])
         c.close()
 
 import atexit

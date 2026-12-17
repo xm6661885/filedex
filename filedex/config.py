@@ -6,21 +6,21 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.environ.get("FILEDEX_CONFIG_DIR", os.path.join(REPO, "data"))
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
-SUGGEST_PROMPT = """你在为个人文件库打标签。标签是用 / 分隔的层级路径，第一段是维度，例如：
-人物/<人名或角色>  主题/<话题>/<子话题>  来源/<平台或渠道>  项目/<项目名>  类型/<内容语义类型>  机构/<单位>  时间/<事件或时期>  状态/<处理状态>
-规则：
-- 优先复用已有标签（见下），确有必要时才新建；可以新建维度，但要克制。
-- 不要重复文件格式、扩展名、所在大类文件夹或年份月份这类可从元数据得到的信息。
-- 只给出有把握的标签，最多 {max_tags} 个；没有合适的就输出 []。
-- 只输出一个 JSON 字符串数组，不要解释。
+SUGGEST_PROMPT = """你在為個人檔案庫打標籤。標籤是用 / 分隔的層級路徑，第一段是維度，例如：
+人物/<人名或角色>  主題/<話題>/<子話題>  來源/<平台或管道>  專案/<專案名>  類型/<內容語意類型>  機構/<單位>  時間/<事件或時期>  狀態/<處理狀態>
+規則：
+- 優先複用已有標籤（見下），確有必要時才新建；可以新建維度，但要克制。
+- 不要重複檔案格式、副檔名、所在大類資料夾或年份月份這類可從中繼資料得到的資訊。
+- 只給出有把握的標籤，最多 {max_tags} 個；沒有合適的就輸出 []。
+- 只輸出一個 JSON 字串陣列，不要解釋。
 
-已有标签（按使用次数）：
+已有標籤（按使用次數）：
 {vocab}
 
-文件：{path}
-大小：{size}  修改时间：{mtime}{origin}
-已有的标签：{have}
-索引内容（可能是摘要、描述或全文节选）：
+檔案：{path}
+大小：{size}  修改時間：{mtime}{origin}
+已有的標籤：{have}
+索引內容（可能是摘要、描述或全文節選）：
 {body}"""
 
 QUERY_PROMPT = """You write SQLite queries for a personal file index. Reply with exactly one read-only
@@ -87,9 +87,9 @@ DEFAULT = {
     # prompt placeholders: {content} {name} {path} {max}
     "keywords": {"enabled": False, "provider": "", "model": "", "max_keywords": 12, "body_chars": 4000,
                  "max_output_tokens": 300, "batch": 20,
-                 "prompt": "为下面的文件内容提取最多 {max} 个检索关键词：人物、地点、作品、主题、专有名词和核心概念，"
-                           "可补充常用同义词或中英文对照。只输出 JSON 字符串数组，例如 [\"关键词1\", \"关键词2\"]。\n\n"
-                           "文件名：{name}\n内容：\n{content}"},
+                 "prompt": "為下面的檔案內容提取最多 {max} 個檢索關鍵字：人物、地點、作品、主題、專有名詞和核心概念，"
+                           "可補充常用同義詞或中英文對照。只輸出 JSON 字串陣列，例如 [\"關鍵字1\", \"關鍵字2\"]。\n\n"
+                           "檔名：{name}\n內容：\n{content}"},
     # Semantic search embeddings from extracted content (filedex/embeddings.py).
     # image_input: pass image thumbnails to a vision-capable embedding model for image files
     # that have no text body (e.g. photos without an AI description).

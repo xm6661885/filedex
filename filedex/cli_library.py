@@ -95,7 +95,7 @@ def cmd_llm(a, cfg):
     elif a.llm_cmd == "test":
         s = llm.resolve(cfg, {"provider": a.provider, "model": a.model})
         print(f"{s['provider']}: {s['base_url']} model={s['model']}")
-        print(llm.chat({**s, "retries": 1}, "回复 OK 两个字母即可。", max_tokens=16))
+        print(llm.chat({**s, "retries": 1}, "回覆 OK 兩個字母即可。", max_tokens=16))
 
 
 def register(sub):

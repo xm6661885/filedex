@@ -1,8 +1,8 @@
 """Tags: the logical structure of the library (physical folders are only file types).
 
-A tag is a '/'-separated path; the first segment is a *dimension* (人物, 主题, 来源...).
+A tag is a '/'-separated path; the first segment is a *dimension* (人物, 主題, 來源...).
 Any depth is allowed and new dimensions need no code or schema change. A file may carry
-any number of tags; tagging "人物/永雏塔菲" makes the file visible under "人物" too.
+any number of tags; tagging "人物/永雛塔菲" makes the file visible under "人物" too.
 
 file_tags.source records why a tag is there:
   manual  - set by a user (web/CLI/API)        import - set when the library imported it
@@ -369,7 +369,7 @@ def _replace_prefix(s, old, new):
 
 
 def rename(con, old, new):
-    """Rename/move a tag subtree ('人物/塔菲' -> '人物/永雏塔菲', or '收藏' -> '状态/收藏').
+    """Rename/move a tag subtree ('人物/塔菲' -> '人物/永雛塔菲', or '收藏' -> '狀態/收藏').
     Merges into the target if it already exists. Rules referencing the tag are updated."""
     old, new = db.norm_tag(old), db.norm_tag(new)
     idx = db.tag_index(con)
@@ -647,13 +647,13 @@ def render_prompt(tpl, values):
     out = tpl
     for k in SUGGEST_PLACEHOLDERS:
         out = out.replace("{" + k + "}", str(values.get(k, "")))
-    return out if "{body}" in tpl else out + "\n\n文件：" + str(values["path"]) + "\n" + str(values["body"])
+    return out if "{body}" in tpl else out + "\n\n檔案：" + str(values["path"]) + "\n" + str(values["body"])
 
 
 def _vocab(con, n=150):
     rows = con.execute("SELECT t.name, count(DISTINCT ft.file_id) c FROM tags t LEFT JOIN file_tags ft ON ft.tag_id=t.id AND ft.file_id IN (SELECT id FROM files WHERE trashed IS NULL) "
                        "GROUP BY t.id ORDER BY c DESC, t.name LIMIT ?", (n,)).fetchall()
-    return ", ".join(r[0] for r in rows) or "（暂无）"
+    return ", ".join(r[0] for r in rows) or "（暫無）"
 
 
 def _parse_tags(text):
@@ -706,7 +706,7 @@ def suggest(cfg, fids, log=None, cancel=None):
                 "max_tags": max_tags, "vocab": vocab, "path": r["path"], "name": os.path.basename(r["path"]),
                 "size": util.human(r["size"]), "mtime": datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d"),
                 "origin": f"\n原始位置：{r['origin']}" if r["origin"] and r["origin"] != r["path"] else "",
-                "have": ", ".join(have) or "无", "body": (r["body"] or "（无）")[:int(scfg.get("body_chars") or 3000)]})
+                "have": ", ".join(have) or "無", "body": (r["body"] or "（無）")[:int(scfg.get("body_chars") or 3000)]})
             try:
                 text = llm.chat(settings, prompt, max_tokens=int(scfg.get("max_output_tokens") or 400))
             except Exception as e:

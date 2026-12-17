@@ -8,13 +8,13 @@ Sources ("specs") describe where files come from and which tags the old location
 
   {"path": "/mnt/extdisk/Storage/Pictures",   # file or directory
    "mode": "copy" | "move",                    # default copy (move for the Inbox)
-   "tags": ["来源/旧硬盘"],                     # every file
-   "map": {"永雏塔菲表情包": ["人物/永雏塔菲", "类型/表情包"],   # dir prefix (glob per segment)
-           "SCNU/*": ["时间/{1}"],                # placeholders as in rules ({1} = 1st folder...)
-           "地铁打卡": {"skip": true},
+   "tags": ["來源/舊硬碟"],                     # every file
+   "map": {"永雛塔菲表情包": ["人物/永雛塔菲", "類型/表情包"],   # dir prefix (glob per segment)
+           "SCNU/*": ["時間/{1}"],                # placeholders as in rules ({1} = 1st folder...)
+           "地鐵打卡": {"skip": true},
            "*": {"category": "Documents"}},       # value: tag list, or {tags, category, skip}
    "unmapped": ["合集/{dir}"],                  # tags for files no "map" key matched
-   "names": {"*.ttf": ["类型/字体"]},           # filename globs -> extra tags
+   "names": {"*.ttf": ["類型/字體"]},           # filename globs -> extra tags
    "projects": false,                           # top-level subfolders are whole projects
    "detect_projects": true,                     # folders with a project marker are kept whole
    "exclude": ["README.md"],                    # globs on name or relative path

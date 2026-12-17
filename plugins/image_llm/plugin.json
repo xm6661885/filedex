@@ -1,6 +1,6 @@
 {
   "name": "image_llm",
-  "description": "图片：压缩后（含 HEIC）发给 OpenAI 兼容视觉模型生成描述，并附带 EXIF 信息",
+  "description": "圖片：壓縮後（含 HEIC）發給 OpenAI 相容視覺模型生成描述，並附帶 EXIF 資訊",
   "extensions": [
     ".jpg",
     ".jpeg",
@@ -18,7 +18,7 @@
     "max_side": 1024,
     "jpeg_quality": 80,
     "min_bytes": 10240,
-    "prompt": "用中文简洁描述这张图片：主体、场景、可见文字（原样转写）、显著物体与颜色。只输出描述，不超过200字。",
+    "prompt": "用繁體中文簡潔描述這張圖片：主體、場景、可見文字（原樣轉寫）、顯著物體與顏色。只輸出描述，不超過200字。",
     "max_output_tokens": 2000
   },
   "max_concurrency": 2,

@@ -1,6 +1,6 @@
 {
   "name": "pdf",
-  "description": "PDF：pypdf 提取文本层全文 + 标题/作者等元数据（扫描件无文本层）",
+  "description": "PDF：pypdf 提取文字層全文 + 標題/作者等中繼資料（掃描件無文字層）",
   "extensions": [
     ".pdf"
   ],

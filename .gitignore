@@ -3,7 +3,9 @@ __pycache__/
 *.pyc
 *.db
 *.db-*
+.DS_Store
 web/node_modules/
 web/dist/
 uploads/
 data/
+scripts/migrate/

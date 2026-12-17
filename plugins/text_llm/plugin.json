@@ -1,6 +1,6 @@
 {
   "name": "text_llm",
-  "description": "代码等文本：LLM 概括文件用途/要点，并默认保留全文以便子串搜索",
+  "description": "程式碼等文字：LLM 概括檔案用途/要點，並預設保留全文以便子字串搜尋",
   "extensions": [
     ".js",
     ".mjs",
@@ -42,7 +42,7 @@
     "include_full_text": true,
     "max_input_chars": 12000,
     "min_chars": 200,
-    "prompt": "用中文概括下面这个文件（路径：{path}）：用途、主要功能/函数/类、关键依赖与配置项。150字以内，只输出概括。\n\n{content}",
+    "prompt": "用繁體中文概括下面這個檔案（路徑：{path}）：用途、主要功能/函式/類別、關鍵依賴與設定項。150字以內，只輸出概括。\n\n{content}",
     "max_output_tokens": 2000
   },
   "llm": true

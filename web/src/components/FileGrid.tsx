@@ -72,7 +72,7 @@ function hlTerms(s: string, terms: string[]): ComponentChildren {
   return out
 }
 
-const REASON_LABEL: Record<string, string> = { name: 'Name', path: 'Path', content: 'Content', keyword: 'Keywords', semantic: 'Semantic', visual: 'Visual' }
+const REASON_LABEL: Record<string, string> = { name: 'Name', path: 'Path', tag: 'Tag', content: 'Content', keyword: 'Keywords', semantic: 'Semantic', visual: 'Visual' }
 
 function MatchBadges({ m }: { m?: FileRow['match'] }) {
   if (!m?.reasons?.length) return null

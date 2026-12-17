@@ -4,7 +4,7 @@ files           : one row per file, metadata + extraction status (+ origin = whe
 fts             : FTS5 (trigram) over name / path / body / kw, rowid == files.id
                   (kw = LLM keywords generated from body, one per line; files.kw_status tracks them)
 emb             : optional dense embeddings per file chunk (float32 BLOB; files.emb_status tracks them)
-tags            : hierarchical tag tree ("人物/永雏塔菲" has parent "人物"); name is the full path
+tags            : hierarchical tag tree ("人物/永雛塔菲" has parent "人物"); name is the full path
 file_tags       : (file, tag, source) — source = manual | import | llm | rule:<id>
 rules           : saved searches that keep tags in sync (filedex/tags.py)
 tag_suggestions : LLM-proposed tags waiting for review
@@ -281,23 +281,32 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
         where.append("(" + " OR ".join("f.path LIKE ? ESCAPE '\\'" for _ in paths) + ")" if paths else "0")
         args.extend(_esc(p)[1:-1] + "/%" for p in paths)
     allow, deny = scope or ((), ())
+    tree = None
+    anc_cache = {}
+    own = lambda ids: f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id{'' if ids is None else ' AND ft.tag_id IN (' + _ids(ids) + ')'})"
+
+    def anc(ids):
+        key = None if ids is None else tuple(ids)
+        if key not in anc_cache:
+            ranges = _tagged_dirs(con, ids)
+            if not ranges:
+                anc_cache[key] = ("0", [])
+            else:
+                a = []
+                for lo, hi in ranges:
+                    a += [lo, hi]
+                anc_cache[key] = ("(" + " OR ".join("(f.path>=? AND f.path<?)" for _ in ranges) + ")", a)
+        sql, a = anc_cache[key]
+        return sql, list(a)
+
+    def match(ids):
+        sql, a = anc(ids)
+        return (f"({own(ids)} OR {sql})" if sql != "0" else own(ids)), a
+
     if tags or not_tags or direct or tagged is not None or allow or deny:
         # A tag on a folder applies to everything below it: own(ids) = the row carries one of
         # the tags, anc(ids) = the row sits strictly inside a folder that does.
         tree = tag_index(con)
-        own = lambda ids: f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id{'' if ids is None else ' AND ft.tag_id IN (' + _ids(ids) + ')'})"
-
-        def anc(ids):
-            ranges = _tagged_dirs(con, ids)
-            if not ranges:
-                return "0", []
-            a = []
-            for lo, hi in ranges: a += [lo, hi]
-            return "(" + " OR ".join("(f.path>=? AND f.path<?)" for _ in ranges) + ")", a
-
-        def match(ids):
-            sql, a = anc(ids)
-            return (f"({own(ids)} OR {sql})" if sql != "0" else own(ids)), a
 
         pos, folds = [], []  # positive conditions, and their inherited-only halves for fold
         for t in direct or []:
@@ -379,16 +388,47 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
         where.append("(char(10)||coalesce(fts.kw,'')||char(10)) LIKE ? ESCAPE '\\'")
         args.append("%" + _esc("\n" + " ".join(str(k).split()) + "\n")[1:-1] + "%")
         need_body = True
-    fts_groups = [alts for neg, alts in groups if not neg and all(len(x) >= 3 for x in alts)]
-    like_groups = [(neg, alts) for neg, alts in groups if neg or any(len(x) < 3 for x in alts)]
+
+    def _matching_tags(alts):
+        if field != "all":
+            return []
+        nonlocal tree
+        if tree is None:
+            tree = tag_index(con)
+        lows = [x.lower() for x in alts if x]
+        return sorted({tid for tid, (tn, _) in tree.by_id.items() if any(xl in tn.lower() for xl in lows)})
+
+    fts_groups, mixed_groups, like_groups = [], [], []
+    all_tag_ids = set()
+    for neg, alts in groups:
+        tids = _matching_tags(alts)
+        if not neg:
+            all_tag_ids.update(tids)
+        if not neg and all(len(x) >= 3 for x in alts):
+            if tids:
+                mixed_groups.append((alts, tids))
+            else:
+                fts_groups.append(alts)
+        else:
+            like_groups.append((neg, alts, tids))
     use_fts = bool(fts_groups)
     src = (lambda c: f"fts.{c}") if use_fts else (lambda c: f"coalesce(fts.{c},'')" if c in ("body", "kw") else f"f.{c}")
-    for neg, alts in like_groups:
+    for alts, tids in mixed_groups:
+        fq = "(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in alts) + ")"
+        tsql, ta = match(tids)
+        where.append(f"(f.id IN (SELECT rowid FROM fts WHERE fts MATCH ?) OR {tsql})")
+        args.append(fq)
+        args.extend(ta)
+    for neg, alts, tids in like_groups:
         parts = []
         for x in alts:
             for c in cols:
                 parts.append(f"{src(c)} LIKE ? ESCAPE '\\'"); args.append(_esc(x))
                 need_body |= c in ("body", "kw")
+        if tids:
+            tsql, ta = match(tids)
+            parts.append(tsql)
+            args.extend(ta)
         where.append(("NOT " if neg else "") + "(" + " OR ".join(parts) + ")")
     if has_content is not None:
         where.append(("" if has_content else "NOT ") + "(length(coalesce(fts.body,''))>0)")
@@ -401,8 +441,11 @@ def _build(con, query, *, ext=None, not_ext=None, under=None, exclude=None, min_
         frm = "FROM fts JOIN files f ON f.id = fts.rowid"
         where.insert(0, "fts MATCH ?"); args.insert(0, fts_q)
     else:
+        if groups and ("body" in cols or "kw" in cols):
+            need_body = True
         frm = "FROM files f" + (" LEFT JOIN fts ON fts.rowid=f.id" if need_body else "")
-    return {"groups": groups, "frm": frm, "where": where, "args": args, "use_fts": use_fts}
+    return {"groups": groups, "frm": frm, "where": where, "args": args, "use_fts": use_fts,
+            "tree": tree, "tag_ids": sorted(all_tag_ids)}
 
 
 def in_scope(con, ids, scope):
@@ -437,7 +480,7 @@ def _ids(ids):
 
 
 def norm_tag(name):
-    """'  人物 / 永雏塔菲/ ' -> '人物/永雏塔菲'. Raises ValueError on empty/invalid names."""
+    """'  人物 / 永雛塔菲/ ' -> '人物/永雛塔菲'. Raises ValueError on empty/invalid names."""
     parts = [p.strip() for p in str(name or "").replace("\\", "/").split("/")]
     parts = [p for p in parts if p]
     if not parts:
@@ -496,12 +539,13 @@ _SEARCH_SEL = ("f.id, f.path, f.name, f.ext, f.size, f.mtime, f.ctime, f.is_dir,
 MODES = ("text", "semantic", "hybrid")
 
 
-def _rrf(lists, k=60):
+def _rrf(lists, k=60, weights=None):
     """Reciprocal Rank Fusion over ranked id lists -> [(id, score)] sorted desc."""
     scores = {}
-    for lst in lists:
+    for idx, lst in enumerate(lists):
+        w = weights[idx] if weights else 1.0
         for rank, fid in enumerate(lst, 1):
-            scores[fid] = scores.get(fid, 0.0) + 1.0 / (k + rank)
+            scores[fid] = scores.get(fid, 0.0) + w / (k + rank)
     return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
@@ -552,7 +596,8 @@ def _search_semantic(con, query, *, mode, limit, offset, snippet_len, sort, coun
         if on_stage:
             on_stage("merge", "Combining text & semantic results")
         k_rrf = max(1, int(embeddings.opts(cfg).get("hybrid_k") or 60))
-        fused = _rrf([[r["id"] for r in text_rows], [fid for fid, _, _ in sem_ranked]], k=k_rrf)
+        fused = _rrf([[r["id"] for r in text_rows], [fid for fid, _, _ in sem_ranked]],
+                     k=k_rrf, weights=[1.25, 1.0])
         scores = dict(fused)
         sem_info = {fid: (dist, ch) for fid, dist, ch in sem_ranked}
         snips = {r["id"]: r.get("snip") for r in text_rows if r.get("snip")}
@@ -579,6 +624,67 @@ def _search_semantic(con, query, *, mode, limit, offset, snippet_len, sort, coun
     return out
 
 
+def _esc_lit(s):
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _rank_sql(con, b, terms, field):
+    """Build SQL score expression (lower/more negative = better) and bound args."""
+    if not terms:
+        return ("bm25(fts, 10.0, 3.0, 1.0, 4.0)" if b["use_fts"] else "0"), []
+    cols = set(_COLS.get(field, _COLS["all"]))
+    parts, args = [], []
+    if b["use_fts"]:
+        parts.append("bm25(fts, 10.0, 3.0, 1.0, 4.0)")
+        if "name" in cols:
+            for t in terms[:4]:
+                tl = t.lower()
+                parts.append("-(CASE WHEN lower(f.name)=? OR lower(f.name) LIKE ? ESCAPE '\\' THEN 12.0 ELSE 0.0 END)")
+                args.extend([tl, _esc_lit(tl) + ".%"])
+        if field == "all" and b.get("tag_ids"):
+            tids = _ids(b["tag_ids"])
+            parts.append(
+                f"-(CASE WHEN EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({tids}) AND ft.source='manual') THEN 10.0 "
+                f"WHEN EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({tids})) THEN 6.0 ELSE 0.0 END)"
+            )
+        return "(" + " + ".join(parts) + ")", args
+
+    tree = b.get("tree")
+    for t in terms[:6]:
+        tl = t.lower()
+        if "name" in cols:
+            parts.append("CASE WHEN lower(f.name)=? OR lower(f.name) LIKE ? ESCAPE '\\' THEN -30.0 "
+                         "WHEN f.name LIKE ? ESCAPE '\\' THEN -18.0 ELSE 0.0 END")
+            args.extend([tl, _esc_lit(tl) + ".%", _esc(t)])
+        if field == "all" and tree is not None:
+            all_tids = [tid for tid, (tn, _) in tree.by_id.items() if tl in tn.lower()]
+            if all_tids:
+                exact_tids = [tid for tid in all_tids
+                              if tl == tree.by_id[tid][0].lower() or tl == tree.by_id[tid][0].rsplit("/", 1)[-1].lower()]
+                cases = []
+                if exact_tids:
+                    cases.append(f"WHEN EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(exact_tids)}) AND ft.source='manual') THEN -28.0")
+                cases.append(f"WHEN EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(all_tids)}) AND ft.source='manual') THEN -24.0")
+                cases.append(f"WHEN EXISTS(SELECT 1 FROM file_tags ft WHERE ft.file_id=f.id AND ft.tag_id IN ({_ids(all_tids)})) THEN -14.0")
+                ranges = _tagged_dirs(con, all_tids)
+                if ranges:
+                    anc_sql = "(" + " OR ".join("(f.path>=? AND f.path<?)" for _ in ranges) + ")"
+                    cases.append(f"WHEN {anc_sql} THEN -9.0")
+                    for lo, hi in ranges:
+                        args.extend([lo, hi])
+                parts.append("CASE " + " ".join(cases) + " ELSE 0.0 END")
+        if "kw" in cols:
+            parts.append("CASE WHEN coalesce(fts.kw,'') LIKE ? ESCAPE '\\' THEN -8.0 ELSE 0.0 END")
+            args.append(_esc(t))
+        if "path" in cols:
+            parts.append("CASE WHEN f.path LIKE ? ESCAPE '\\' THEN -5.0 ELSE 0.0 END")
+            args.append(_esc(t))
+        if "body" in cols:
+            parts.append("CASE WHEN coalesce(fts.body,'') LIKE ? ESCAPE '\\' THEN -2.0 ELSE 0.0 END")
+            args.append(_esc(t))
+    return ("(" + " + ".join(parts) + ")" if parts else "0"), args
+
+
 def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", count_cap=0,
            with_tags=False, with_keywords=False, mode="text", cfg=None, on_stage=None, **flt):
     """Return list of dict rows. field: all|name|path|content|fast|keywords (fast = name+path
@@ -598,17 +704,13 @@ def search(con, query="", *, limit=20, offset=0, snippet_len=24, sort="rank", co
     order = SORTS[sort]
     sel = _SEARCH_SEL
     terms = [x for neg, alts in b["groups"] if not neg for x in alts]
+    score, sa = ("0", []) if order else _rank_sql(con, b, terms, field)
     if b["use_fts"]:
         snip = "NULL" if field == "fast" else f"snippet(fts, 2, '[', ']', '…', {int(snippet_len)})"
-        sql = (f"SELECT {sel}, bm25(fts, 10.0, 3.0, 1.0, 4.0) AS score, {snip} AS snip {wsql} "
-               f"ORDER BY {order or 'score'} LIMIT ? OFFSET ?")
-        rows = con.execute(sql, b["args"] + [limit, offset]).fetchall()
+        sql = (f"SELECT {sel}, {score} AS score, {snip} AS snip {wsql} "
+               f"ORDER BY {order or 'score, f.mtime DESC'} LIMIT ? OFFSET ?")
+        rows = con.execute(sql, sa + b["args"] + [limit, offset]).fetchall()
     else:
-        # name hits rank above path hits above body hits
-        score, sa = "0", []
-        if terms:
-            score = "(CASE WHEN f.name LIKE ? ESCAPE '\\' THEN 0 WHEN f.path LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END)"
-            sa = [_esc(terms[0])] * 2
         sql = (f"SELECT {sel}, {score} AS score, NULL AS snip {wsql} "
                f"ORDER BY {order or 'score, f.mtime DESC'} LIMIT ? OFFSET ?")
         rows = con.execute(sql, sa + b["args"] + [limit, offset]).fetchall()
@@ -719,14 +821,21 @@ def _fill_snips_and_matches(con, rows, terms, snippet_len, *, field="all", sem_i
     cols = set(_COLS.get(field, _COLS["all"]))
     need_fts = field != "fast" or bool(sem_info)
     fts_rows = {}
+    ids = [r["id"] for r in rows]
     if need_fts:
-        ids = [r["id"] for r in rows]
         # Read capped prefix in one batch so 5 MB files don't stall Python on Atom CPU.
         for i in range(0, len(ids), 500):
             for rid, body, blen, kw in con.execute(
                 f"SELECT rowid, substr(body, 1, 200000), length(body), kw FROM fts WHERE rowid IN ({_ids(ids[i:i + 500])})"
             ):
                 fts_rows[rid] = (body or "", blen or 0, kw or "")
+    ft_rows, tagged_dir_ranges = {}, []
+    if field == "all" and low:
+        ft_rows = file_tags(con, ids)
+        tree = tag_index(con)
+        match_tids = [tid for tid, (tn, _) in tree.by_id.items() if any(q in tn.lower() for q in low)]
+        if match_tids:
+            tagged_dir_ranges = _tagged_dirs(con, match_tids)
     emb_mod = None
     if sem_info:
         from . import embeddings as emb_mod
@@ -745,6 +854,12 @@ def _fill_snips_and_matches(con, rows, terms, snippet_len, *, field="all", sem_i
                 add_reason("name")
             elif "path" in cols and any(t in path_l for t in low):
                 add_reason("path")
+            if field == "all":
+                hit_tags = [t["tag"] for t in ft_rows.get(fid, []) if any(q in t["tag"].lower() for q in low)]
+                if hit_tags or any(lo <= (r.get("path") or "") < hi for lo, hi in tagged_dir_ranges):
+                    add_reason("tag")
+                    if hit_tags and not has_fts_snip:
+                        r["_tag_snip"] = "Tags: " + ", ".join(_highlight_text(t, low) or t for t in hit_tags[:4])
             if "kw" in cols and kw:
                 kw_lines = [k for k in kw.split("\n") if k]
                 hit_kws = [k for k in kw_lines if any(t in k.lower() for t in low)]
@@ -765,10 +880,10 @@ def _fill_snips_and_matches(con, rows, terms, snippet_len, *, field="all", sem_i
                         r["snip"] = seg
                         has_fts_snip = True
                         add_reason("content")
+            kw_snip = r.pop("_kw_snip", None)
+            tag_snip = r.pop("_tag_snip", None)
             if not has_fts_snip:
-                r["snip"] = r.pop("_kw_snip", None)
-            else:
-                r.pop("_kw_snip", None)
+                r["snip"] = kw_snip or tag_snip or r.get("snip")
         sim = prev.get("sim")
         if sem_info and fid in sem_info:
             dist, ch_idx = sem_info[fid]

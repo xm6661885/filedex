@@ -60,8 +60,8 @@ Clients should check `api` (bumped on breaking changes) and `features`.
 {"id": 123, "path": "/Users/xm666/Storage/Pictures/IMG_0049.JPG", "name": "IMG_0049.JPG",
  "ext": ".jpg", "size": 2345678, "mtime": 1790000000.0, "ctime": 1790000000.0, "is_dir": 0,
  "plugin": "image_llm", "status": "done", "origin": "/mnt/extdisk/Storage/Pictures/iCloud/IMG_0049.JPG",
- "category": "Pictures", "score": 0, "snip": "…[匹配]…",
- "tags": [{"tag": "来源/iCloud相册", "sources": ["import"]}]}
+ "category": "Pictures", "score": 0, "snip": "…[符合]…",
+ "tags": [{"tag": "來源/iCloud相簿", "sources": ["import"]}]}
 ```
 
 `status`: `pending` (not extracted yet) · `done` · `error` · `skip` (no extractor; name/path
@@ -180,9 +180,9 @@ Replace the indexed text (status `manual`, never overwritten) / re-extract one f
 
 ## Tags — the virtual folders
 
-Tags are `/`-separated paths; the first segment is a dimension (`人物`, `主题`, `来源`,
-`类型`, `项目`, `机构`, `时间`, `合集`, `状态`… — any new one just works). A file tagged
-`人物/永雏塔菲/表情` also appears under `人物/永雏塔菲` and `人物`.
+Tags are `/`-separated paths; the first segment is a dimension (`人物`, `主題`, `來源`,
+`類型`, `專案`, `機構`, `時間`, `合集`, `狀態`… — any new one just works). A file tagged
+`人物/永雛塔菲/表情` also appears under `人物/永雛塔菲` and `人物`.
 
 ### `GET /api/tags/tree?parent=人物` (+ search filters)
 One level of the tree, counted against the current search:
@@ -190,7 +190,7 @@ One level of the tree, counted against the current search:
 ```json
 {"tag": {"id": 3, "name": "人物", "label": "人物", "color": null, "icon": null, "description": null, "pinned": 0, "ord": 0, "hidden": false},
  "path": [{"name": "人物", "label": "人物"}],
- "children": [{"id": 5, "name": "人物/永雏塔菲", "label": "永雏塔菲", "count": 2706, "size": 5000000000,
+ "children": [{"id": 5, "name": "人物/永雛塔菲", "label": "永雛塔菲", "count": 2706, "size": 5000000000,
                "has_children": false, "color": null, "icon": null, "description": null, "pinned": 0, "ord": 0, "hidden": false}],
  "total": 2723, "direct": 0}
 ```
@@ -199,7 +199,7 @@ Children are sorted by `ord` (manual order, set by reorder) and then by count. `
 files with the tag itself but none of its sub-tags (list them with `search?direct=`).
 `hidden` tags are still returned; the web sidebar folds them away.
 Without `parent`: dimensions, plus `total` and `untagged` (list with `search?tagged=0`). Files of a folder:
-`GET /api/search?tag=人物/永雏塔菲&sort=mtime`. Typical app navigation: tree level →
+`GET /api/search?tag=人物/永雛塔菲&sort=mtime`. Typical app navigation: tree level →
 child folders + `search?tag=` grid with `/api/thumb` → `/api/show` → `/api/file`.
 
 ### `GET /api/tags?prefix=&limit=` → `[{"name", "count", "pinned", "fav"}]` (autocomplete; `fav` = favorites position, 0 = none)
@@ -256,8 +256,8 @@ A rule = search + filters + tag templates. After every index run (and on save) i
 are recomputed: new matches gain them, files that stopped matching lose them.
 
 ```json
-{"name": "周杰伦", "query": "周杰伦", "filters": {"ext": ["m4a"], "under": ["/Users/xm666/Storage/Music"]},
- "tags": ["歌手/周杰伦"], "enabled": true}
+{"name": "周杰倫", "query": "周杰倫", "filters": {"ext": ["m4a"], "under": ["/Users/xm666/Storage/Music"]},
+ "tags": ["歌手/周杰倫"], "enabled": true}
 ```
 
 Templates: `{1}`..`{9}` = N-th folder below the first `under`, `{dir}` = the whole relative
@@ -490,7 +490,7 @@ struct Filedex {
     }
 }
 // let level: TagTree = try await fx.get("tags/tree", [.init(name: "parent", value: "人物")])
-// let page: SearchPage = try await fx.get("search", [.init(name: "tag", value: "人物/永雏塔菲"),
+// let page: SearchPage = try await fx.get("search", [.init(name: "tag", value: "人物/永雛塔菲"),
 //                                                   .init(name: "sort", value: "mtime"), .init(name: "count", value: "100000")])
 // AVPlayer: request /api/v1/link?id=… and play the returned `file` URL (Range supported).
 ```

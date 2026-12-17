@@ -20,7 +20,7 @@ class Hooked(Base):
     """FakeLLM with a per-request hook (to act while a file is being extracted)."""
     def setUp(self):
         super().setUp()
-        self.reply, FakeLLM.reply = FakeLLM.reply, "一张测试图片"
+        self.reply, FakeLLM.reply = FakeLLM.reply, "一張測試圖片"
         self.hook = None
         orig = FakeLLM.do_POST
         test = self
@@ -64,12 +64,12 @@ class EmptyReplyTests(Hooked):
         self.assertEqual(indexer.requeue(self.cfg, c, "errors"), 1)
         self.assertEqual(indexer.requeue(self.cfg, c, "incomplete", plugin="image_llm"), 1)
         c.commit()
-        FakeLLM.reply = "一张测试图片"
+        FakeLLM.reply = "一張測試圖片"
         Indexer(self.cfg, log=lambda m: None).run(scan=False)
         for p in (a, b):
             r = self.row(c, p)
             self.assertEqual(r["status"], "done")
-            self.assertIn("一张测试图片", r["body"])
+            self.assertIn("一張測試圖片", r["body"])
         self.assertEqual(indexer.requeue(self.cfg, c, "incomplete"), 0)
         c.close()
 
@@ -90,7 +90,7 @@ class ConcurrentExtractTests(Hooked):
         r = c.execute("SELECT f.path, f.status, fts.body FROM files f JOIN fts ON fts.rowid=f.id WHERE f.id=?", (fid,)).fetchone()
         self.assertEqual(r["path"], os.path.join(self.lib, "Pictures", "a.png"))
         self.assertEqual(r["status"], "done")
-        self.assertIn("一张测试图片", r["body"])
+        self.assertIn("一張測試圖片", r["body"])
         c.close()
 
     def test_replaced_during_extraction_stays_pending(self):
@@ -124,17 +124,17 @@ class FavoriteTests(Base):
         Indexer(self.cfg, log=lambda m: None).run()
         c = db.connect(self.cfg["db_path"])
         fa = c.execute("SELECT id FROM files WHERE path=?", (a,)).fetchone()[0]
-        tags.add(c, [fa], ["歌手/周杰伦"])
-        self.assertEqual(tags.set_favorites(c, ["收藏", "歌手/周杰伦", "收藏"]), ["收藏", "歌手/周杰伦"])
+        tags.add(c, [fa], ["歌手/周杰倫"])
+        self.assertEqual(tags.set_favorites(c, ["收藏", "歌手/周杰倫", "收藏"]), ["收藏", "歌手/周杰倫"])
         c.commit()
         tags.prune(c)  # an unused favorite survives prune
-        self.assertEqual([f["name"] for f in tags.favorites(c)], ["收藏", "歌手/周杰伦"])
+        self.assertEqual([f["name"] for f in tags.favorites(c)], ["收藏", "歌手/周杰倫"])
         self.assertEqual({r["name"]: r["fav"] for r in tags.listing(c)}["收藏"], 1)
         tags.rename(c, "歌手", "Artists")
-        self.assertEqual([f["name"] for f in tags.favorites(c)], ["收藏", "Artists/周杰伦"])
+        self.assertEqual([f["name"] for f in tags.favorites(c)], ["收藏", "Artists/周杰倫"])
         self.assertTrue(any(t["name"] == "收藏" and t["fav"] == 1 for t in tags.export(c)["tags"]))
-        tags.set_favorites(c, ["Artists/周杰伦"])
-        self.assertEqual([f["name"] for f in tags.favorites(c)], ["Artists/周杰伦"])
+        tags.set_favorites(c, ["Artists/周杰倫"])
+        self.assertEqual([f["name"] for f in tags.favorites(c)], ["Artists/周杰倫"])
         self.assertIsNone(c.execute("SELECT 1 FROM tags WHERE name=?", ("收藏",)).fetchone())  # unused + no longer favorite: pruned
         c.close()
 
@@ -150,14 +150,14 @@ class KeywordTests(Base):
         super().tearDown()
 
     def test_pipeline_search_manual(self):
-        a = write(os.path.join(self.lib, "Documents", "a.md"), "台风天气预报 内容")
-        b = write(os.path.join(self.lib, "Documents", "b.md"), "别的东西")
-        FakeLLM.reply = '好的：["气象", "Typhoon", "气象", "#预报"]'
+        a = write(os.path.join(self.lib, "Documents", "a.md"), "颱風天氣預報 內容")
+        b = write(os.path.join(self.lib, "Documents", "b.md"), "別的東西")
+        FakeLLM.reply = '好的：["氣象", "Typhoon", "氣象", "#預報"]'
         r = Indexer(self.cfg, log=lambda m: None).run()
         self.assertEqual(r["keywords"], 2)
         c = db.connect(self.cfg["db_path"])
         fa = c.execute("SELECT id FROM files WHERE path=?", (a,)).fetchone()[0]
-        self.assertEqual(keywords.of_file(c, fa), {"keywords": ["气象", "Typhoon", "预报"], "status": "done", "error": None})
+        self.assertEqual(keywords.of_file(c, fa), {"keywords": ["氣象", "Typhoon", "預報"], "status": "done", "error": None})
         prompt = FakeLLM.calls[-1]["messages"][0]["content"]
         self.assertNotIn("{content}", prompt)
         # normal search hits keywords; the exact filter matches whole keywords only
@@ -165,15 +165,15 @@ class KeywordTests(Base):
         self.assertEqual(len(db.search(c, "typhoon", field="fast")), 0)
         self.assertEqual(len(db.search(c, "", keyword=["typhoon"])), 2)
         self.assertEqual(len(db.search(c, "", keyword=["typh"])), 0)
-        self.assertEqual(db.search(c, "台风", keyword="气象", with_keywords=True)[0]["keywords"], ["气象", "Typhoon", "预报"])
+        self.assertEqual(db.search(c, "颱風", keyword="氣象", with_keywords=True)[0]["keywords"], ["氣象", "Typhoon", "預報"])
         self.assertEqual(db.facets(c, by="keyword")[0]["count"], 2)
         # manual keywords survive a content change; generated ones are redone
-        keywords.set_manual(c, fa, ["手动", "手动", " 词 "]); c.commit()
-        write(a, "改过的内容", mtime=12345)
+        keywords.set_manual(c, fa, ["手動", "手動", " 詞 "]); c.commit()
+        write(a, "改過的內容", mtime=12345)
         write(b, "也改了", mtime=12345)
         FakeLLM.reply = '["新的"]'
         Indexer(self.cfg, log=lambda m: None).run()
-        self.assertEqual(keywords.of_file(c, fa)["keywords"], ["手动", "词"])
+        self.assertEqual(keywords.of_file(c, fa)["keywords"], ["手動", "詞"])
         self.assertEqual(keywords.of_file(c, fa)["status"], "manual")
         fb = c.execute("SELECT id FROM files WHERE path=?", (b,)).fetchone()[0]
         self.assertEqual(keywords.of_file(c, fb)["keywords"], ["新的"])
@@ -189,9 +189,9 @@ class KeywordTests(Base):
         Indexer(self.cfg, log=lambda m: None).run(scan=False)
         self.assertEqual(keywords.of_file(c, fa)["keywords"], ["好了"])
         # rules can filter on keywords
-        rid = tags.save_rule(c, {"name": "kw", "filters": {"keyword": ["好了"]}, "tags": ["有关键词"]})
+        rid = tags.save_rule(c, {"name": "kw", "filters": {"keyword": ["好了"]}, "tags": ["有關鍵詞"]})
         tags.run_rules(c, [rid])
-        self.assertEqual([r["id"] for r in db.search(c, "", tags=["有关键词"])], [fa])
+        self.assertEqual([r["id"] for r in db.search(c, "", tags=["有關鍵詞"])], [fa])
         c.close()
 
     def test_disabled_does_nothing(self):
@@ -241,12 +241,12 @@ class KeywordTests(Base):
           CREATE VIRTUAL TABLE fts USING fts5(name, path, body, tokenize='trigram case_sensitive 0');
           CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
           INSERT INTO files VALUES(7,'/x/a.txt','/x','a.txt','.txt',1,1,1,0,'text','done',NULL,1,1);
-          INSERT INTO fts(rowid,name,path,body) VALUES(7,'a.txt','/x/a.txt','旧的正文内容');
+          INSERT INTO fts(rowid,name,path,body) VALUES(7,'a.txt','/x/a.txt','舊的正文內容');
           INSERT INTO meta VALUES('schema_version','4');""")
         c.commit(); c.close()
         c = db.connect(p)
         self.assertEqual([r[1] for r in c.execute("PRAGMA table_info(fts)")], ["name", "path", "body", "kw"])
-        self.assertEqual(db.search(c, "正文内容")[0]["id"], 7)
+        self.assertEqual(db.search(c, "正文內容")[0]["id"], 7)
         self.assertEqual(keywords.todo(c), 1)
         c.close()
 
@@ -258,12 +258,12 @@ class SuggestPromptTests(Base):
         c = db.connect(self.cfg["db_path"])
         fid = c.execute("SELECT id FROM files WHERE name='a.md'").fetchone()[0]
         c.close()
-        old, FakeLLM.reply = FakeLLM.reply, '["主题/测试"]'
+        old, FakeLLM.reply = FakeLLM.reply, '["主題/測試"]'
         try:
-            self.cfg["suggest"] = {**self.cfg["suggest"], "prompt": "给 {name} 最多 {max_tags} 个标签 {json}"}
+            self.cfg["suggest"] = {**self.cfg["suggest"], "prompt": "給 {name} 最多 {max_tags} 個標籤 {json}"}
             self.assertEqual(tags.suggest(self.cfg, [fid])["suggested"], 1)
             p = FakeLLM.calls[-1]["messages"][0]["content"]
-            self.assertTrue(p.startswith("给 a.md 最多 6 个标签 {json}"))  # unknown braces kept
+            self.assertTrue(p.startswith("給 a.md 最多 6 個標籤 {json}"))  # unknown braces kept
             self.assertIn("正文ABC", p)  # no {body}: content appended
         finally:
             FakeLLM.reply = old
@@ -287,7 +287,7 @@ class UploadLockApiTests(test_api.ApiTests):
             os.close(bulk); api_files.UPLOAD_LOCK_WAIT = 20
 
     def test_keyword_and_favorite_routes(self):
-        a = write(os.path.join(self.lib, "Documents", "a.md"), "内容")
+        a = write(os.path.join(self.lib, "Documents", "a.md"), "內容")
         Indexer(self.cfg, log=lambda m: None).run()
         st, res = self.call("GET", "/api/search?q=a.md")
         fid = res["rows"][0]["id"]

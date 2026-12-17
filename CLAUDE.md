@@ -83,5 +83,5 @@ Session 2026-12-03: unified background scheduler in `server.py` (single sequenti
 TODO:
 1. 1246 image_llm rows are "done" with only EXIF lines (empty model replies). Queue with Settings → Extraction → "Retry empty AI results" or `filedex reextract incomplete` (auto_extract is on, so they run right away; ~1 LLM call each). Ask before running; then decide whether to enable keywords.
 2. Look at the new UI (desktop + phone) in a real browser (couldn't here) and fix what's off.
-4. BililiveRecorder and the collect agent still write to old paths. Done: autotask wechat/qq_file_archive (tag `SCNU/Timeline/<yyyy.MM>`) and tafi_short/sing_video (tag `ACG/永雏塔菲/短视频`) now use `filedex storage add` via `~/Automations/scripts/lib/filedex_store.py`.
+4. BililiveRecorder and the collect agent still write to old paths. Done: autotask wechat/qq_file_archive (tag `SCNU/Timeline/<yyyy.MM>`) and tafi_short/sing_video (tag `ACG/永雛塔菲/短影片`) now use `filedex storage add` via `~/Automations/scripts/lib/filedex_store.py`.
 5. Decide the fate of `/mnt/extdisk/Storage`. Optional: PWA manifest, AI tag suggestions in batches, more rules.

@@ -172,7 +172,7 @@ def _sql(cfg, session, args):
         def cell(v):
             if isinstance(v, bytes):
                 return f"<binary {len(v)} bytes>"
-            return v[:1200] + ("… [截断]" if len(v) > 1200 else "") if isinstance(v, str) else v
+            return v[:1200] + ("… [截斷]" if len(v) > 1200 else "") if isinstance(v, str) else v
         shown, chars = [], 0
         for r in raw:
             item = [cell(v) for v in r]
@@ -231,10 +231,10 @@ def _read(cfg, session, args, resolve):
             data = f.read(length * 4 + 4)
         decoded = data.decode("utf-8", "replace")
         if b"\0" in data or (decoded and decoded.count("\ufffd") / len(decoded) > 0.05):
-            source = "磁盘文件（二进制预览）"
+            source = "磁碟檔案（二進位預覽）"
             body = ""
         else:
-            source = "磁盘文件（UTF-8；offset 为字节）"
+            source = "磁碟檔案（UTF-8；offset 為位元組）"
             body = decoded
     text = body[:length] if disk_bytes is not None else body[offset:offset + length]
     result = {"id": fid, "path": path, "source": source, "offset": offset,
@@ -242,7 +242,7 @@ def _read(cfg, session, args, resolve):
               "has_more": offset + len(data) < disk_bytes if disk_bytes is not None else offset + length < len(body)}
     if disk_bytes is not None:
         result["total_bytes"] = disk_bytes
-        if source == "磁盘文件（二进制预览）":
+        if source == "磁碟檔案（二進位預覽）":
             result["binary_preview_hex"] = data[:256].hex(" ")
     image = None
     if row["ext"].lower() in IMAGE_EXTS and os.path.isfile(path):
@@ -344,32 +344,32 @@ def run(question, cfg, session, emit, resolve):
         recent_files = session.files[-50:]
         history = session.history[-20:]
     previous = file_rows(cfg, session, ids=recent_files)["rows"] if recent_files else []
-    previous_text = ("\n本次对话之前已找到的文件（ID 路径，可再次查询或 read_file）：\n" +
+    previous_text = ("\n本次對話之前已找到的檔案（ID 路徑，可再次查詢或 read_file）：\n" +
                      "\n".join(f"{r['id']} {r['path']}" for r in previous)) if previous else ""
-    system = ("你是 filedex 文件搜索 Agent。用户要你在本机索引中找文件并回答。\n"
-              "已索引目录：\n" + roots + "\n"
+    system = ("你是 filedex 檔案搜尋 Agent。使用者要你在本機索引中找檔案並回答。\n"
+              "已索引目錄：\n" + roots + "\n"
               "SQLite 表：files(id,path,dir,name,ext,size,mtime,ctime,is_dir,plugin,status,error,indexed_at,seen,origin)；"
-              "标签：tags(id,name,parent_id) 的 name 是 / 分隔的层级路径（如 人物/永雏塔菲，第一段是维度）；"
-              "file_tags(file_id,tag_id,source)。查某标签及其子标签：EXISTS(SELECT 1 FROM file_tags ft JOIN tags t ON t.id=ft.tag_id "
-              "WHERE ft.file_id=f.id AND (t.name='人物/永雏塔菲' OR t.name LIKE '人物/永雏塔菲/%'))。"
-              "先 SELECT name FROM tags 了解有哪些标签；按人物/主题/来源等找文件时优先用标签，再结合文件名和内容。"
-              "fts 是 FTS5 trigram 表，rowid=files.id，字段 name,path,body,kw（kw = LLM 从内容生成的关键词，每行一个，可能为空）。"
-              "每个文件的文件名和路径在 files.name/files.path，也在 fts.name/fts.path；"
-              "提取的索引内容在 fts.body。找文件时必须同时考虑文件名、路径和内容，不能只查 body。"
+              "標籤：tags(id,name,parent_id) 的 name 是 / 分隔的層級路徑（如 人物/永雛塔菲，第一段是維度）；"
+              "file_tags(file_id,tag_id,source)。查某標籤及其子標籤：EXISTS(SELECT 1 FROM file_tags ft JOIN tags t ON t.id=ft.tag_id "
+              "WHERE ft.file_id=f.id AND (t.name='人物/永雛塔菲' OR t.name LIKE '人物/永雛塔菲/%'))。"
+              "先 SELECT name FROM tags 了解有哪些標籤；按人物/主題/來源等找檔案時優先用標籤，再結合檔名和內容。"
+              "fts 是 FTS5 trigram 表，rowid=files.id，欄位 name,path,body,kw（kw = LLM 從內容生成的關鍵字，每行一個，可能為空）。"
+              "每個檔案的檔名和路徑在 files.name/files.path，也在 fts.name/fts.path；"
+              "提取的索引內容在 fts.body。找檔案時必須同時考慮檔名、路徑和內容，不能只查 body。"
               "可先用 SELECT f.id,f.path,f.name FROM files f LEFT JOIN fts ON fts.rowid=f.id "
-              "WHERE f.is_dir=0 AND (f.name LIKE '%关键词%' OR f.path LIKE '%关键词%' OR fts.body LIKE '%关键词%' OR fts.kw LIKE '%关键词%')；"
-              "SQL 支持 JOIN、FTS5 MATCH、LIKE、聚合、排序、子查询，以及 size 字节数和 mtime Unix 秒数筛选。"
-              "短于 3 字符的词用 LIKE；多词可组合 AND/OR，必要时换同义词并检查不同扩展名。"
-              "若用 FTS5，示例：SELECT f.id,f.path FROM fts JOIN files f ON f.id=fts.rowid "
-              "WHERE fts MATCH '关键词' AND f.is_dir=0。"
-              "索引内容可能为空或过时；必要时用 read_file 阅读原文件或图片。"
-              "SQL 只能查询，单次最多返回 200 行；更多结果请用 LIMIT/OFFSET 翻页。"
-              "找文件的 SQL 必须返回 files.id AS id 或 files.path AS path，以便列入“找到的文件”。"
-              "这是连续对话，理解本轮问题时要结合前面的用户问题、回答和已找到的文件。"
-              "允许多轮工具调用，先搜索和核实，再回答。不得声称未核实的内容。"
-              "最终回答使用 Markdown。要展示一个搜索结果卡片，在独立一行写 [[file:文件ID]]，"
-              "可多次使用。只能引用本次会话工具查找到的文件 ID；不要把这种标记放进代码块。"
-              "给出简明结论，并说明关键筛选依据。" + previous_text)
+              "WHERE f.is_dir=0 AND (f.name LIKE '%關鍵字%' OR f.path LIKE '%關鍵字%' OR fts.body LIKE '%關鍵字%' OR fts.kw LIKE '%關鍵字%')；"
+              "SQL 支援 JOIN、FTS5 MATCH、LIKE、聚合、排序、子查詢，以及 size 位元組數和 mtime Unix 秒數篩選。"
+              "短於 3 字元的詞用 LIKE；多詞可組合 AND/OR，必要時換同義詞並檢查不同副檔名。"
+              "若用 FTS5，範例：SELECT f.id,f.path FROM fts JOIN files f ON f.id=fts.rowid "
+              "WHERE fts MATCH '關鍵字' AND f.is_dir=0。"
+              "索引內容可能為空或過時；必要時用 read_file 閱讀原檔案或圖片。"
+              "SQL 只能查詢，單次最多回傳 200 列；更多結果請用 LIMIT/OFFSET 翻頁。"
+              "找檔案的 SQL 必須回傳 files.id AS id 或 files.path AS path，以便列入「找到的檔案」。"
+              "這是連續對話，理解本輪問題時要結合前面的使用者問題、回答和已找到的檔案。"
+              "允許多輪工具呼叫，先搜尋和核實，再回答。不得聲稱未核實的內容。"
+              "最終回答使用 Markdown。要展示一個搜尋結果卡片，在獨立一行寫 [[file:檔案ID]]，"
+              "可多次使用。只能引用本次工作階段工具查找到的檔案 ID；不要把這種標記放進程式碼區塊。"
+              "給出簡明結論，並說明關鍵篩選依據。" + previous_text)
     messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": question}]
     for turn in range(13):
         if session.cancel.is_set():
@@ -411,9 +411,9 @@ def run(question, cfg, session, emit, resolve):
                 emit({"type": "tool_result", "name": name, "summary": tool_text, "error": True})
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_text})
             if image:
-                images.append({"type": "text", "text": f"工具 read_file 返回的文件 {args['id']} 的实际图片："})
+                images.append({"type": "text", "text": f"工具 read_file 回傳的檔案 {args['id']} 的實際圖片："})
                 images.append({"type": "image_url", "image_url": {"url": image}})
         if images:
             messages.append({"role": "user", "content": images})
         if turn == 11:
-            messages.append({"role": "user", "content": "工具调用次数已用完，请基于现有结果直接回答。"})
+            messages.append({"role": "user", "content": "工具呼叫次數已用完，請基於現有結果直接回答。"})

@@ -296,7 +296,7 @@ def llm_test(req):
     s = llm.resolve(cfg, {"provider": req.b("provider"), "model": req.b("model")})
     t0 = time.time()
     try:
-        text = llm.chat({**s, "retries": 1}, "回复 OK 两个字母即可。", max_tokens=16)
+        text = llm.chat({**s, "retries": 1}, "回覆 OK 兩個字母即可。", max_tokens=16)
     except Exception as e:
         return {"ok": False, "error": str(e), "seconds": round(time.time() - t0, 2)}
     return {"ok": True, "reply": text[:200], "model": s["model"], "seconds": round(time.time() - t0, 2)}

@@ -57,30 +57,30 @@ class ApiTests(Base):
         self.assertIn("content", res["rows"][0]["match"]["reasons"])
         fid = res["rows"][0]["id"]
         # tags (rolled-up counts + last_used in /api/tags)
-        st, _ = self.call("POST", "/api/tags/add", {"ids": [fid], "tags": ["主题/API", "人物/测试"]})
+        st, _ = self.call("POST", "/api/tags/add", {"ids": [fid], "tags": ["主題/API", "人物/測試"]})
         self.assertEqual(st, 200)
         st, listing = self.call("GET", "/api/tags")
         self.assertEqual(st, 200)
         by_name = {t["name"]: t for t in listing}
-        self.assertEqual(by_name["主题"]["count"], 1)  # rolled-up parent count, not 0
-        self.assertGreater(by_name["主题/API"]["last_used"], 0)
+        self.assertEqual(by_name["主題"]["count"], 1)  # rolled-up parent count, not 0
+        self.assertGreater(by_name["主題/API"]["last_used"], 0)
         # dashboard & extensions endpoints
         st, exts = self.call("GET", "/api/extensions")
         self.assertEqual((st, exts[0]["ext"], exts[0]["count"]), (200, ".txt", 1))
         st, dash = self.call("GET", "/api/dashboard")
         self.assertEqual((st, dash["files"], dash["tags"]["tagged"]), (200, 1, 1))
         st, tree = self.call("GET", "/api/tags/tree")
-        self.assertEqual({c["name"]: c["count"] for c in tree["children"]}, {"主题": 1, "人物": 1})
-        st, tree = self.call("GET", "/api/tags/tree?parent=" + urllib.parse.quote("主题"))
+        self.assertEqual({c["name"]: c["count"] for c in tree["children"]}, {"主題": 1, "人物": 1})
+        st, tree = self.call("GET", "/api/tags/tree?parent=" + urllib.parse.quote("主題"))
         self.assertEqual(tree["children"][0]["label"], "API")
-        st, res = self.call("GET", "/api/search?count=10&tag=" + urllib.parse.quote("主题"))
+        st, res = self.call("GET", "/api/search?count=10&tag=" + urllib.parse.quote("主題"))
         self.assertEqual(res["total"], 1)
-        self.assertEqual({t["tag"] for t in res["rows"][0]["tags"]}, {"主题/API", "人物/测试"})
+        self.assertEqual({t["tag"] for t in res["rows"][0]["tags"]}, {"主題/API", "人物/測試"})
         st, d = self.call("GET", f"/api/show?id={fid}")
         self.assertEqual(len(d["tags"]), 2)
         self.assertEqual(d["category"], "Documents")
         # rules
-        st, r = self.call("POST", "/api/rules/save", {"name": "txt", "filters": {"ext": ["txt"]}, "tags": ["格式/文本"]})
+        st, r = self.call("POST", "/api/rules/save", {"name": "txt", "filters": {"ext": ["txt"]}, "tags": ["格式/文字"]})
         self.assertEqual((st, r["run"][0]["matched"]), (200, 1))
         st, r = self.call("POST", "/api/rules/save", {"name": "bad", "tags": ["x"]})
         self.assertEqual(st, 400)
@@ -98,12 +98,12 @@ class ApiTests(Base):
         # path confinement
         self.assertEqual(self.call("GET", "/api/file?path=/etc/passwd")[0], 403)
         # upload waits in Inbox even if a removed organize parameter is sent
-        st, up = self.call("POST", "/api/upload?name=pic.jpg&organize=1&tag=" + urllib.parse.quote("来源/iPhone"), b"\xff\xd8jpegdata",
+        st, up = self.call("POST", "/api/upload?name=pic.jpg&organize=1&tag=" + urllib.parse.quote("來源/iPhone"), b"\xff\xd8jpegdata",
                            headers={"Content-Type": "application/octet-stream"})
         self.assertEqual(st, 200, up)
         self.assertEqual(up["path"], os.path.join(self.lib, "Inbox", "pic.jpg"))
         st, d = self.call("GET", f"/api/show?id={up['id']}")
-        self.assertEqual([t["tag"] for t in d["tags"]], ["来源/iPhone"])
+        self.assertEqual([t["tag"] for t in d["tags"]], ["來源/iPhone"])
         # session-only endpoints refuse tokens
         self.assertEqual(self.call("GET", "/api/config")[0], 403)
         self.assertEqual(self.call("POST", "/api/storage/categories", {})[0], 403)

@@ -1,107 +1,107 @@
 ---
 name: filedex
-description: 本机文件索引搜索与标签库（类似 Spotlight + 标签虚拟文件夹）。按文件名/路径/文本内容/音频标签/图片 AI 描述做严格子串搜索，按层级标签（人物/主题/来源/合集…）浏览，并可按后缀、目录、大小、修改时间过滤；也能给文件打标签、写标签规则、把文件放进 ~/Storage 文件库。当需要在本机找文件、找"哪个文件里写了 X"、找某首歌/某张图、按人物或主题找一类文件、给文件分类打标签，或在 grep/find 太慢、范围太大时使用。
+description: 本機檔案索引搜尋與標籤庫（類似 Spotlight + 標籤虛擬資料夾）。按檔名/路徑/標籤/文字內容/音訊標籤/圖片 AI 描述做嚴格子字串搜尋，按層級標籤（人物/主題/來源/合集…）瀏覽，並可按副檔名、目錄、大小、修改時間過濾；也能給檔案打標籤、寫標籤規則、把檔案放進 ~/Storage 檔案庫。當需要在本機找檔案、找「哪個檔案裡寫了 X」、找某首歌/某張圖、按人物或主題找一類檔案、給檔案分類打標籤，或在 grep/find 太慢、範圍太大時使用。
 ---
 
 # filedex
 
-`filedex` 查询本机预先建好的 SQLite 索引（由 svc-panel 托管的 filedex 服务定时增量更新），速度比 find/grep 快得多。项目目录：install.sh 所在目录（见 `~/.local/bin/filedex` 包装脚本），配置与数据位于项目目录下的 `data/`（`data/config.json`）。
+`filedex` 查詢本機預先建好的 SQLite 索引（由 svc-panel 託管的 filedex 服務定時增量更新），速度比 find/grep 快得多。專案目錄：`install.sh` 所在目錄（見 `~/.local/bin/filedex` 包裝腳本），設定與資料位於專案目錄下的 `data/`（`data/config.json`）。
 
-文件库 `~/Storage` 按**类型平铺**（Pictures/Videos/Music/Documents/Software/Archives/Projects/Others，Projects 下每个项目保持整个文件夹）；人物、主题、来源、合集等分类全部是**层级标签**（如 `人物/永雏塔菲`、`来源/小红书`、`合集/广东城际开通`），不要按文件夹路径猜分类，用 `-t` 按标签找。设计说明见 `docs/LIBRARY.md`。
+檔案庫 `~/Storage` 按**類型平鋪**（Pictures/Videos/Music/Documents/Software/Archives/Projects/Others，Projects 下每個專案保持整個資料夾）；人物、主題、來源、合集等分類全部是**層級標籤**（如 `人物/永雛塔菲`、`來源/小紅書`、`合集/廣東城際開通`），不要按資料夾路徑猜分類，用 `-t` 按標籤找或直接搜尋標籤關鍵字。設計說明見 `docs/LIBRARY.md`。
 
-## 搜索
+## 搜尋
 
 ```sh
-filedex search 关键词                 # 名称+路径+内容+关键词，多个词为 AND，均为大小写不敏感的子串匹配
-filedex search "带 空格 的短语"         # 引号内作为一个整体子串（shell 需要再套一层：'"a b"'）
-filedex search -f name report         # 仅文件名；-f path / -f content（提取内容+关键词）/ -f keywords
-filedex search -k 台风 --show-keywords  # 带有该关键词（整词，大小写不敏感，可重复）的文件；--show-keywords 显示关键词
-filedex search -F report              # 快速模式：只匹配文件名+路径，不搜内容（更快，适合按名字找文件）
-filedex search -S 报销流程             # 语义向量搜索（需先生成嵌入向量，适合同义/概念搜索）
-filedex search --hybrid 报销流程       # 混合搜索（全文 + 语义 RRF 融合，兼顾精确词与语义）
-filedex search -e pdf -e md 合同       # 按后缀
-filedex search -u ~/Storage --after 7d   # 目录 + 7 天内修改（也支持 2026-01-01、12h）
-filedex search --min-size 100M --sort size   # 无关键词时纯按元数据筛选
-filedex search 晴天 -e mp3            # 音频标签（标题/艺人/专辑/歌词）
-filedex search 猫 -e jpg -e heic      # 图片 AI 描述
-filedex search 发票 -e pdf -e docx -e xlsx   # PDF/Office 全文
-filedex search -f content 数据库迁移 -e py    # 代码文件含 LLM 概括（【LLM 概括】开头）
-filedex search -l ...                 # 只输出路径；--json 结构化；-n 50 --offset 50 翻页
-filedex show /path/to/file            # 查看某文件的索引元数据与提取内容
+filedex search 關鍵字                 # 名稱+路徑+標籤+內容+關鍵字，多個詞為 AND，均為大小寫不敏感的子字串匹配
+filedex search "帶 空格 的短語"         # 引號內作為一個整體子字串（shell 需要再套一層：'"a b"'）
+filedex search -f name report         # 僅檔名；-f path / -f content（提取內容+關鍵字）/ -f keywords
+filedex search -k 颱風 --show-keywords  # 帶有該關鍵字（整詞，大小寫不敏感，可重複）的檔案；--show-keywords 顯示關鍵字
+filedex search -F report              # 快速模式：只匹配檔名+路徑，不搜內容與標籤（更快，適合按名字找檔案）
+filedex search -S 報銷流程             # 語意向量搜尋（需先生成嵌入向量，適合同義/概念搜尋）
+filedex search --hybrid 報銷流程       # 混合搜尋（全文 + 語意 RRF 融合，兼顧精確詞與語意）
+filedex search -e pdf -e md 合同       # 按副檔名
+filedex search -u ~/Storage --after 7d   # 目錄 + 7 天內修改（也支援 2026-01-01、12h）
+filedex search --min-size 100M --sort size   # 無關鍵字時純按中繼資料篩選
+filedex search 晴天 -e mp3            # 音訊標籤（標題/藝人/專輯/歌詞）
+filedex search 貓 -e jpg -e heic      # 圖片 AI 描述
+filedex search 發票 -e pdf -e docx -e xlsx   # PDF/Office 全文
+filedex search -f content 資料庫遷移 -e py    # 程式碼檔案含 LLM 概括（【LLM 概括】開頭）
+filedex search -l ...                 # 只輸出路徑；--json 結構化；-n 50 --offset 50 翻頁
+filedex show /path/to/file            # 查看某檔案的索引中繼資料與提取內容
 ```
 
-### 查询语法与高级过滤
+### 查詢語法與進階過濾
 
 ```sh
-filedex search 合同 '报价|估价'             # a|b 任一命中；多个词仍为 AND
-filedex search 合同 -- -草稿 -模板           # -词 排除；排除词必须放在 `--` 之后（否则被当成选项）
-filedex search -u ~/Docs -u ~/Storage 发票   # -u 可重复（OR）
-filedex search -x node_modules -x /.git/ config   # -x 排除路径中含该子串的
-filedex search -E log -E tmp 错误            # -E 排除后缀
-filedex search --regex '/20\d\d-\d\d/.*\.jpg$' -e jpg   # Python 正则（不区分大小写）匹配完整路径，配合其它过滤以缩小范围
-filedex search --dirs-only -F 项目           # 只找目录（--dirs 则文件+目录）
-filedex search --content no -e pdf          # 没提取出文本的文件（扫描件等）；--content yes 相反
-filedex search --status error --plugin pdf  # 按提取状态/插件（可重复）
+filedex search 合同 '報價|估價'             # a|b 任一命中；多個詞仍為 AND
+filedex search 合同 -- -草稿 -範本           # -詞 排除；排除詞必須放在 `--` 之後（否則被當成選項）
+filedex search -u ~/Docs -u ~/Storage 發票   # -u 可重複（OR）
+filedex search -x node_modules -x /.git/ config   # -x 排除路徑中含該子字串的
+filedex search -E log -E tmp 錯誤            # -E 排除副檔名
+filedex search --regex '/20\d\d-\d\d/.*\.jpg$' -e jpg   # Python 正則（不區分大小寫）匹配完整路徑，配合其它過濾以縮小範圍
+filedex search --dirs-only -F 專案           # 只找目錄（--dirs 則檔案+目錄）
+filedex search --content no -e pdf          # 沒提取出文字的檔案（掃描件等）；--content yes 相反
+filedex search --status error --plugin pdf  # 按提取狀態/外掛（可重複）
 filedex search --sort mtime_asc ...         # 排序：rank mtime mtime_asc size size_asc name name_desc path ctime
-filedex search -c 发票 -e pdf                # 只输出命中数
-filedex search --jsonl --fields path,size,mtime_iso,snip 发票   # 每行一个 JSON，字段可选（另有 name ext plugin status score ctime is_dir）
-filedex search -l -0 -e log --min-size 1G | xargs -0 ls -l   # NUL 分隔路径
-filedex search --snippet-len 60 关键词       # 更长的命中片段
+filedex search -c 發票 -e pdf                # 只輸出命中數
+filedex search --jsonl --fields path,size,mtime_iso,snip 發票   # 每行一個 JSON，欄位可選（另有 name ext plugin status score ctime is_dir）
+filedex search -l -0 -e log --min-size 1G | xargs -0 ls -l   # NUL 分隔路徑
+filedex search --snippet-len 60 關鍵字       # 更長的命中片段
 ```
 
-### 标签（虚拟文件夹）
+### 標籤（虛擬資料夾）
 
 ```sh
-filedex tag tree                      # 所有维度及文件数（-d 2 限深度；可带搜索词/过滤，只统计命中的文件）
-filedex tag tree -p 人物              # 某个标签下的子标签
-filedex search -t 人物/永雏塔菲 -e gif   # 有该标签或其子标签的文件；-t 可重复（AND），-T 排除
-filedex search --tagged no            # 没有任何标签的文件
-filedex search --direct 永雏塔菲        # 只打了「永雏塔菲」本身、不在任何子标签里的文件（待细分）
-filedex search --show-tags 关键词      # 结果下显示标签（--json 结果里自带 tags 和 keywords）
-filedex tag show FILE                 # 某文件的标签及来源（manual/import/llm/规则名）
-filedex tag add FILE... -t 主题/旅行 -t 人物/我   # FILE 可为路径或 id
-filedex tag rm FILE -t 主题/旅行
-filedex tag bulk 发票 -e pdf --add 类型/发票     # 给所有搜索结果加/减标签（--remove）
-filedex tag mv 收藏 状态/收藏          # 重命名/移动子树，目标已存在则合并；规则同步更新
-filedex tag move 歌手/周杰伦 收藏       # 变成「收藏」的子标签（保留名字和文件）；省略父标签 = 移回顶层
-filedex tag order 歌单 歌手 永雏塔菲     # 同层标签手动排序（其余按文件数排在后面）
-filedex tag hide 旧标签 ; filedex tag show-tag 旧标签   # 在网页侧边栏折叠到「Hidden」/恢复
-filedex tag meta 歌手 --color '#e8a0b0' --description 说明 --pin   # 颜色、悬停说明、无文件也保留
-filedex tag fav [--add T] [--remove T] [--set A B C]   # 常用标签（网页打标签时优先显示，按此顺序）
-filedex rule ls | rule preview ... | rule add -N 名称 [搜索词与过滤] --add '标签/{1}'   # 规则：保存的搜索，索引后自动同步标签
-filedex suggest run -n 20 | suggest ls | suggest accept FILE   # AI 标签建议（需确认才生效）
+filedex tag tree                      # 所有維度及檔案數（-d 2 限深度；可帶搜尋詞/過濾，只統計命中的檔案）
+filedex tag tree -p 人物              # 某個標籤下的子標籤
+filedex search -t 人物/永雛塔菲 -e gif   # 有該標籤或其子標籤的檔案；-t 可重複（AND），-T 排除
+filedex search --tagged no            # 沒有任何標籤的檔案
+filedex search --direct 永雛塔菲        # 只打了「永雛塔菲」本身、不在任何子標籤裡的檔案（待細分）
+filedex search --show-tags 關鍵字      # 結果下顯示標籤（--json 結果裡自帶 tags 和 keywords）
+filedex tag show FILE                 # 某檔案的標籤及來源（manual/import/llm/規則名）
+filedex tag add FILE... -t 主題/旅行 -t 人物/我   # FILE 可為路徑或 id
+filedex tag rm FILE -t 主題/旅行
+filedex tag bulk 發票 -e pdf --add 類型/發票     # 給所有搜尋結果加/減標籤（--remove）
+filedex tag mv 收藏 狀態/收藏          # 重新命名/移動子樹，目標已存在則合併；規則同步更新
+filedex tag move 歌手/周杰倫 收藏       # 變成「收藏」的子標籤（保留名字和檔案）；省略父標籤 = 移回頂層
+filedex tag order 歌單 歌手 永雛塔菲     # 同層標籤手動排序（其餘按檔案數排在後面）
+filedex tag hide 舊標籤 ; filedex tag show-tag 舊標籤   # 在網頁側邊欄折疊到「Hidden」/恢復
+filedex tag meta 歌手 --color '#e8a0b0' --description 說明 --pin   # 顏色、懸停說明、無檔案也保留
+filedex tag fav [--add T] [--remove T] [--set A B C]   # 常用標籤（網頁打標籤時優先顯示，按此順序）
+filedex rule ls | rule preview ... | rule add -N 名稱 [搜尋詞與過濾] --add '標籤/{1}'   # 規則：儲存的搜尋，索引後自動同步標籤
+filedex suggest run -n 20 | suggest ls | suggest accept FILE   # AI 標籤建議（需確認才生效）
 ```
 
-打标签前先 `filedex tag tree` 看已有词汇，优先复用已有标签；批量分类优先写规则（会自动维护），而不是逐个手动打。
+打標籤前先 `filedex tag tree` 看已有詞彙，優先複用已有標籤；批次分類優先寫規則（會自動維護），而不是逐個手動打。
 
-### 聚合（先摸清分布再细查）
+### 聚合（先摸清分布再細查）
 
 ```sh
-filedex facet 发票                    # 按后缀统计命中数/总大小（facet 接受与 search 相同的过滤参数）
-filedex facet -b dir --depth 4 -e mp3 # 按目录前 N 级聚合：歌都在哪
+filedex facet 發票                    # 按副檔名統計命中數/總大小（facet 接受與 search 相同的過濾參數）
+filedex facet -b dir --depth 4 -e mp3 # 按目錄前 N 級聚合：歌都在哪
 filedex facet -b year -e jpg -e heic  # 按年份（-b month 按月）；-b plugin / -b status / -b dir / -b tag / -b keyword
-filedex kw top -e pdf                 # 命中文件里最常见的关键词
+filedex kw top -e pdf                 # 命中檔案裡最常見的關鍵字
 ```
 
-### 查看内容
+### 查看內容
 
 ```sh
-filedex show FILE -g 数据库 -C 2      # 只看内容里含该词的行（带行号和上下文），长文件优先用这个
-filedex show FILE --start 4000        # 内容分页（默认显示 4000 字符，--max-chars 调整）；--full 全部
+filedex show FILE -g 資料庫 -C 2      # 只看內容裡含該詞的行（帶行號和上下文），長檔案優先用這個
+filedex show FILE --start 4000        # 內容分頁（預設顯示 4000 字元，--max-chars 調整）；--full 全部
 ```
 
-输出里 `[...]` 内为内容命中片段。没结果时考虑：换更短的子串、去掉过滤条件、`filedex status` 看索引是否最新。
+輸出裡 `[...]` 內為內容命中片段。沒結果時考慮：換更短的子字串、去掉過濾條件、`filedex status` 看索引是否最新。
 
-## 维护
+## 維護
 
-- `filedex status`：文件数、上次扫描、是否正在运行。`filedex errors`：提取失败列表。`filedex plugins`：插件及后缀路由。
-- 重新提取：`filedex reextract errors|incomplete|all [--plugin P] [-n]`（incomplete = 标记成功但模型其实没返回内容的，如只有 size/EXIF 行的图片；-n 只计数），之后服务会自动跑，或 `filedex index --no-scan`。
-- 关键词（`keywords.enabled` 开启后提取完自动生成）：`filedex kw show FILE`、`kw set FILE 词...`（手动，内容变化也保留；不给词 = 恢复自动）、`kw gen FILE`（立即生成一个）、`kw status`、`kw requeue [errors|all]`、`kw run -n 50`（`--force` = 未开启自动时也跑）。
-- 语义向量（可选开关 `embeddings.enabled`，默认关闭）：`filedex embed status`、`embed run -n 50 [--force]`、`embed requeue [errors|all]`；`filedex index --no-embed` 跳过。更换模型或维度后会自动清空重建。
-- 手动更新：`filedex index`（若服务正在跑会提示；加 `--wait` 等待；结束时顺带生成缩略图，`--no-thumbs` 跳过）。服务会处理 Inbox 和后台批次，一般不必手动。
-- 缩略图：`filedex thumbs --status` 看待生成数，`filedex thumbs -n 200` 生成一批，`--force` 全部重做。服务在空闲时自动小批生成（`storage.auto_thumbs`）。
-- 手动编辑过的记录状态为 `manual`，扫描/提取不会覆盖（Web UI 的“立即索引”可恢复自动提取）。
-- 文件库命令：`filedex storage info|categories|inbox|check`；`storage organize ID... [-c 分类|--split]` 显式整理收件箱（split 把收件箱内相对目录变为手动标签）；`storage add FILE... [-t TAG] [--name N] [--move]` 把本地文件导入收件箱并打标签（脚本/自动任务用，等待运行中的索引任务最多 `--wait` 秒）；`storage rename ID NAME`、`trash ID...`、`restore ID...`；`storage rebalance [--apply]` 预览/执行扩展名归类。迁移导入保留 `filedex library plan|apply --spec FILE`。**移动/删除用户文件前先 plan 给用户确认。**
-- 文件在库内移动/改名后，下次扫描会识别并保留标签和 AI 描述。
-- 模型服务统一在 `llm.providers`（`filedex llm ls` / `llm test`）。HTTP API 文档：`docs/API.md`（App 用 `filedex token create 名称` 生成 Bearer token）。
-- Web UI：https://filedex.xm728070.dpdns.org （密码在配置文件里，不要在聊天中输出 api_key）。
+- `filedex status`：檔案數、上次掃描、是否正在執行。`filedex errors`：提取失敗列表。`filedex plugins`：外掛及副檔名路由。
+- 重新提取：`filedex reextract errors|incomplete|all [--plugin P] [-n]`（incomplete = 標記成功但模型其實沒回傳內容的，如只有 size/EXIF 行的圖片；-n 只計數），之後服務會自動跑，或 `filedex index --no-scan`。
+- 關鍵字（`keywords.enabled` 開啟後提取完自動生成）：`filedex kw show FILE`、`kw set FILE 詞...`（手動，內容變化也保留；不給詞 = 恢復自動）、`kw gen FILE`（立即生成一個）、`kw status`、`kw requeue [errors|all]`、`kw run -n 50`（`--force` = 未開啟自動時也跑）。
+- 語意向量（可選開關 `embeddings.enabled`，預設關閉）：`filedex embed status`、`embed run -n 50 [--force]`、`embed requeue [errors|all]`；`filedex index --no-embed` 跳過。更換模型或維度後會自動清空重建。
+- 手動更新：`filedex index`（若服務正在跑會提示；加 `--wait` 等待；結束時順帶生成縮圖，`--no-thumbs` 跳過）。服務會處理 Inbox 和後台批次，一般不必手動。
+- 縮圖：`filedex thumbs --status` 看待生成數，`filedex thumbs -n 200` 生成一批，`--force` 全部重做。服務在空閒時自動小批生成（`storage.auto_thumbs`）。
+- 手動編輯過的記錄狀態為 `manual`，掃描/提取不會覆蓋（Web UI 的「立即索引」可恢復自動提取）。
+- 檔案庫命令：`filedex storage info|categories|inbox|check`；`storage organize ID... [-c 分類|--split]` 顯式整理收件匣（split 把收件匣內相對目錄變為手動標籤）；`storage add FILE... [-t TAG] [--name N] [--move]` 把本機檔案匯入收件匣並打標籤（腳本/自動任務用，等待執行中的索引任務最多 `--wait` 秒）；`storage rename ID NAME`、`trash ID...`、`restore ID...`；`storage rebalance [--apply]` 預覽/執行副檔名歸類。遷移匯入保留 `filedex library plan|apply --spec FILE`。**移動/刪除使用者檔案前先 plan 給使用者確認。**
+- 檔案在庫內移動/改名後，下次掃描會識別並保留標籤和 AI 描述。
+- 模型服務統一在 `llm.providers`（`filedex llm ls` / `llm test`）。HTTP API 文件：`docs/API.md`（App 用 `filedex token create 名稱` 生成 Bearer token）。
+- Web UI：`http://127.0.0.1:8768`（密碼在設定檔裡，不要在聊天中輸出 `api_key`）。
